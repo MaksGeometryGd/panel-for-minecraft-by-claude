@@ -14,6 +14,7 @@
 #include <vector>
 #include <map>
 #include <array>
+#include <chrono>
 #include <deque>
 #include <set>
 #include <atomic>
@@ -95,6 +96,16 @@ static bool loadImg(Img &im, const char *lib = nullptr) {
     fclose(f);
     im.base = im.segs.empty() ? 0 : lo;
     return !im.segs.empty();
+}
+
+static bool loadImgFast(Img &im) {                                  // как loadImg, но образ живёт 2 с: опросы панели не парсят /proc/self/maps каждый раз
+    static std::mutex mu; static Img cache; static Str cacheLib; static long long t0 = 0;
+    long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cache.segs.empty() && cacheLib == g_lib && now - t0 < 2000) { im = cache; return true; }
+    Img t; if (!loadImg(t)) return false;
+    cache = t; cacheLib = g_lib; t0 = now; im = t;
+    return true;
 }
 
 static const Seg *segAt(const Img &im, uintptr_t a, size_t n) {
@@ -985,6 +996,22 @@ static void veinFlood(uintptr_t reg, const int *o, int R, size_t cap, std::vecto
 }
 static int hookInstall(const Img &im, uintptr_t off, int mode, int arg, uintptr_t val, Str &msg, int isa);
 // getPickRange (слот 11) начинается с IT-блока и ПК-относительной загрузки float: inline-хук (Dobby) её ломает. Вместо хука подменяем указатель в vtable GameMode и подклассов.
+// ---- запись настоящей добычи (режим 9): какие функции GameMode зовёт игра и с какими аргументами, пока ты ломаешь блок
+static std::mutex g_prMx; static std::deque<Str> g_probe; static long long g_pt0 = 0;
+static Str probeDump(uintptr_t v) {                                  // указатель -> 12 байт по нему, иначе просто число
+    uint8_t b[12];
+    if (v > 0x10000 && guarded(b, (const void *)v, 12)) { char o[40]; snprintf(o, sizeof o, "*%02X%02X%02X%02X.%02X%02X%02X%02X.%02X%02X%02X%02X", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]); return o; }
+    return hx(v);
+}
+static void probeLog(int slotNo, const uintptr_t *a, uintptr_t r) {
+    long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int p[3]; Str pos = "-";
+    if (a[1] > 0x10000 && guarded(p, (const void *)a[1], 12)) { char t[48]; snprintf(t, sizeof t, "(%d,%d,%d)", p[0], p[1], p[2]); pos = t; }
+    char b[420]; std::lock_guard<std::mutex> lk(g_prMx);
+    if (!g_pt0) g_pt0 = now;
+    snprintf(b, sizeof b, "+%lldms слот%d pos=%s a2=%s a3=%s a4=%s a5=%s ret=%s", now - g_pt0, slotNo, pos.c_str(), hx(a[2]).c_str(), probeDump(a[3]).c_str(), probeDump(a[4]).c_str(), hx(a[5]).c_str(), hx(r).c_str());
+    g_probe.push_back(b); if (g_probe.size() > 250) g_probe.pop_front();
+}
 struct Pick { uintptr_t orig = 0, val = 0, fp = 0; bool on = false, done = false; uint32_t calls = 0; };
 static Pick g_pick;
 static uintptr_t pickRep(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
@@ -1048,6 +1075,7 @@ static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
     uintptr_t vblk = 0;
     if (s.mode == 7 && !g_inArea && a[1] > 0x10000) vblk = veinPre(a[0], a[1]);   // тип блока читаем до слома
     uintptr_t r = ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    if (s.mode == 9) probeLog(s.arg, a, r);
     if (s.mode == 7 && vblk && (r & 0xFF)) veinPost(s.orig, a, vblk);
     if (s.mode == 4 && !g_inArea && (r & 0xFF) && a[1] > 0x10000) {   // слом вокруг: оригинал уже сломал блок, ломаем соседей
         int p[3];
@@ -1114,7 +1142,7 @@ static Str hooksList() {
     for (int i = 0; i < 16; i++) {
         const Slot &s = g_slots[i];
         if (!s.used) continue;
-        const char *m = s.mode == 0 ? "лог" : s.mode == 1 ? "ret" : s.mode == 2 ? "set" : s.mode == 3 ? "арг" : s.mode == 4 ? "area" : s.mode == 5 ? "зона" : s.mode == 6 ? "place" : s.mode == 7 ? "vein" : "vtick";
+        const char *m = s.mode == 0 ? "лог" : s.mode == 1 ? "ret" : s.mode == 2 ? "set" : s.mode == 3 ? "арг" : s.mode == 4 ? "area" : s.mode == 5 ? "зона" : s.mode == 6 ? "place" : s.mode == 7 ? "vein" : s.mode == 9 ? "запись" : "vtick";
         uint32_t c = s.calls.load(); double sec = (now - s.t0) / 1000.0; char t[64];
         snprintf(t, sizeof t, "%.1f", sec > 0.5 ? c / sec : 0.0);
         out += "#" + std::to_string(i) + " " + hx(s.off) + (s.arm ? " ARM" : " T") + " режим=" + m + (s.mode == 3 ? " арг=" + std::to_string(s.arg) : Str()) + " val=" + hx(s.val) + " вызовов=" + std::to_string(c) + " (" + t + "/с)\n   арги:";
@@ -3410,31 +3438,39 @@ aside .lg{color:#fff}
 <div class="fn c" onclick="azGo()"><div class=nm>Multiple destroy<div class=sub id=azs>выключено</div></div><div class=sw id=azsw></div></div>
 <div class=zr><b>Ш</b><select id=azw><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select><b>В</b><select id=azh><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select><b>Г</b><select id=azd><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></div>
 <div class="pre sm" style="margin-top:4px"><button class=s onclick="azP(1,1,1)">1x1</button><button class=s onclick="azP(3,2,1)">3x2</button><button class=s onclick="azP(3,3,1)">3x3</button><button class=s onclick="azP(5,5,1)">5x5</button><button class=s onclick="azP(3,3,3)">3x3x3</button></div>
-<small>Работает только в локальном мире. Ш × В в плоскости грани, Г вглубь. Адрес destroyBlock ищется сам.</small></div>
+</div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Multiple place</h3>
 <div class="fn c" onclick="plGo()"><div class=nm>Multiple place<div class=sub id=pls>выключено</div></div><div class=sw id=plsw></div></div>
 <div class=zr><b>Ш</b><select id=plw><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select><b>В</b><select id=plh><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select></div>
 <div class="pre sm" style="margin-top:4px"><button class=s onclick="plP(3,1)">3x1</button><button class=s onclick="plP(3,3)">3x3</button><button class=s onclick="plP(5,5)">5x5</button><button class=s onclick="plP(9,9)">9x9</button></div>
 <details style="margin-top:6px"><summary style="cursor:pointer;color:var(--dim);font-size:11px">Если не ставит</summary>
 <div class=row><b style="align-self:center">слот</b><select id=plsl><option>6</option><option selected>7</option><option>8</option></select></div>
-<small>Слот vtable GameMode: 7 = buildBlock. Если блоки не ставятся, выключи, поменяй слот на 6 или 8 и включи снова.</small></details>
-<small>Только локальный мир. Ставит пластину Ш × В вокруг блока, на который поставил, в плоскости грани. Блоки нужны в запасе (в выживании тратятся). Глубины нет: слой ставится не раньше, чем появится опора.</small></div>
+<small>Слот 7 = buildBlock; не ставит — 6 или 8.</small></details>
+</div>
+<div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>FPS-монитор</h3>
+<div class="fn c" onclick="fpGo()"><div class=nm>FPS<div class=sub id=fps>выключен</div></div><div class=sw id=fpsw></div></div>
+<button onclick="call('fpsdiag',{})">Диагностика: старт / результат</button>
+<div class=grid2><button class=s onclick="call('fpsdiag',{si:0})">vsync выкл</button><button class=s onclick="call('fpsdiag',{si:1})">vsync вкл</button></div></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Vein miner (дерево)</h3>
 <div class="fn c" onclick="vmGo()"><div class=nm>Vein miner<div class=sub id=vms style="white-space:pre-wrap">выключено</div></div><div class=sw id=vmsw></div></div>
 <div class=zr><b>Режим</b><select id=vmm onchange="if(VM)vmSend(1)"><option value=l>Local world</option><option value=g>Global (всё дерево)</option></select><b>R</b><select id=vmr onchange="if(VM)vmSend(1)"><option>2</option><option>4</option><option selected>6</option><option>8</option><option>12</option><option>16</option></select></div>
 <div class=row><button class=s id=vml onclick="vmLearn()">Запомнить дерево: выкл</button><button class=s onclick="vmClear()">Сбросить</button></div>
 <div class=row><button class=s id=vmv onclick="vmSv()">Серверный режим: выкл</button></div>
-<small>Local: сломал бревно — ломаются связанные брёвна в радиусе R. Global: сломал бревно — ломается всё дерево целиком (до 1500 блоков), радиус не нужен. Деревья определяются сами по имени блока. Если в строке «последний блок» стоит «-» или дерево не берётся: включи «Запомнить дерево», сломай по бревну каждой породы, выключи. Multiple destroy при включении отключается. «Серверный режим» (экспериментально) перед каждым лишним блоком запускает start, после — stop, как настоящая добыча, чтобы слом дошёл до сервера в мультиплеере; без него лишние блоки ломаются только у тебя.</small></div>
+<div class=row><button class=s onclick="call('vein',{probe:1})">Записать добычу</button><button class=s onclick="call('vein',{probe:2})">Показать запись</button></div>
+<small>Local: радиус R. Global: всё дерево. Серверный режим экспериментальный.</small></div>
+<div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Патч → функция</h3>
+<div class=row><input id=fnn placeholder="имя, например Грани"></div>
+<button onclick="fnSave()">Сохранить патчи сессии как функцию</button></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Заготовки (хуки)</h3>
 <div id=prl><small>…</small></div>
 <div class=grid3 style="margin-top:6px"><button class=s onclick="call('gmslots',{n:40})">Слоты GameMode</button><button class=s onclick="call('hooks',{})">Список хуков</button><button class=s onclick="call('hooksave',{})">Запомнить хуки</button></div>
-<small>Включить = поставить хук в режиме «вернуть значение». Где слот известен (Reach), адрес находится сам, остальным нужен адрес функции: впиши hex и включи. Значение: float или целое, как в строке. Только одиночная игра.</small></div>
+</div>
 <div class=card><h3><svg class=ic><use href="#i-search"/></svg>Лимиты (константы)</h3>
 <div class=row><input id=lf1 value=30 inputmode=decimal><input id=lf2 value=110 inputmode=decimal><select id=lt style="flex:.6"><option value=f>float</option><option value=i>int</option></select></div>
 <button onclick="call('fpair',{f1:v('lf1'),f2:v('lf2'),t:v('lt')})"><svg class=ic><use href="#i-search"/></svg>Найти пару констант</button>
 <div class=row style="margin-top:6px"><input id=la placeholder="адрес (hex)"><input id=ln placeholder="новое"></div>
 <div class=grid3><button onclick="call('fset',{a:v('la'),f:v('ln'),t:v('lt'),k:0})">Применить</button><button class=s onclick="call('fset',{a:v('la'),f:v('ln'),t:v('lt'),k:1})">+ запомнить</button><button class=d onclick="call('undo',{a:v('la')})">Откат</button></div>
-<small>По умолчанию ищет зажим FOV 30 и 110 (рядом лежащие константы). Для чанков: тип int и числа из твоих находок (например 5 и 13). Литерал в коде общий для всех мест, где он читается: смотри, что сломалось, и откатывай.</small></div>
+</div>
 </div>
 </div>
 <div class=pg id=pm style="display:none">
@@ -3444,8 +3480,8 @@ aside .lg{color:#fff}
 <div id=ostep style="display:none">
 <div class=grid2><button onclick="ofNext()">Изменил → сузить</button><button class=s onclick="ofSame()">Не менял → отсеять шум</button></div></div>
 <div class=grid2 style="margin-top:5px"><button class=s onclick="ofChains()">Цепочки заново</button><button class=d onclick="ofReset()">Сброс</button></div>
-<small id=omsg>Введи значение, как оно сейчас в игре. Дальше панель скажет, что делать.</small><div id=ores></div>
-<small>Глубина и макс. смещение берутся из «Помощники поиска → Цепочка». Нажми на строку: цепочка скопируется.</small></div>
+<small id=omsg>Текущее значение из игры.</small><div id=ores></div>
+</div>
 <details class=card id=wz><summary><svg class=ic><use href="#i-search"/></svg>Мастер: найти HP / позицию / броню / голод<svg class=ic><use href="#i-plus"/></svg></summary><div style="padding:0 9px 9px">
 <select id=zf onchange="zSet()"><option value=hp>Здоровье</option><option value=pos>Позиция</option><option value=armor>Броня</option><option value=food>Голод</option></select>
 <small id=zh></small>
@@ -3482,16 +3518,16 @@ aside .lg{color:#fff}
 <div class=card><h3><svg class=ic><use href="#i-search"/></svg>Помощники поиска</h3>
 <div class=seg id=hseg><button class=on onclick="hs('s')">Строки</button><button onclick="hs('n')">Соседи</button><button onclick="hs('c')">Цепочка</button><button onclick="hs('p')">Путь</button></div>
 <div id=hs_s><input id=hsq placeholder="текст, например zombie или ник"><div class=row><select id=hsa><option value=0>куча</option><option value=1>вся rw-память</option></select><button onclick="hStr()"><svg class=ic><use href="#i-search"/></svg>Найти</button></div>
-<small>Ищет текст в памяти игры (ник, имя моба, id блока). Нажми на результат: адрес подставится в остальные вкладки. Глаз справа показывает значение по этому адресу вживую.</small></div>
+</div>
 <div id=hs_n style="display:none"><div class=lgd><i style="color:var(--cf)">■ float</i><i style="color:var(--ci)">■ int</i><i style="color:var(--cl)">→ lib</i><i style="color:var(--cp)">→ память</i><i style="color:var(--cs)">■ текст</i><i style="color:var(--cz)">■ 0</i></div><input id=hna placeholder="адрес (hex), пусто = из поля адреса выше"><div class=row><input id=hnb value=64 inputmode=numeric placeholder="назад, байт"><input id=hnc value=192 inputmode=numeric placeholder="вперёд, байт"><button onclick="hNear()">Показать</button></div>
-<small>Показывает, что лежит в памяти вокруг адреса: числа (int / float), ссылки на другие места и текст. Так видно, где рядом HP, координаты и т.д. Жёлтые строки — ссылки внутрь libminecraftpe.so (часто это начало объекта). Нажми на строку: адрес уйдёт в «Путь».</small></div>
+</div>
 <div id=hs_c style="display:none"><input id=hca placeholder="адрес цели (hex)"><div class=grid3><select id=hcd><option>1</option><option>2</option><option selected>3</option><option>4</option></select><select id=hco><option value=256>смещ. до 0x100</option><option value=1024 selected>до 0x400</option><option value=4096>до 0x1000</option><option value=16384>до 0x4000</option></select><button onclick="hChain()">Искать</button></div>
 <div class=row><select id=hck><option value="player.chain">→ player.chain</option><option value="mob.list">→ mob.list</option><option value="block.chain">→ block.chain</option></select><button class=d onclick="api('hptr',{c:1})">Стоп</button></div>
-<small>Адрес в памяти меняется при каждом запуске игры, а «постоянный путь» к нему — нет. Это поиск такого пути: от неподвижной точки внутри libminecraftpe.so до твоего значения. Идёт в фоне. Кнопка «в конфиг» запишет путь в настройки World. Для mob.list цель — ячейка списка с указателем на моба.</small></div>
+</div>
 <div id=hs_p style="display:none"><input id=hpe placeholder="адрес начала объекта (hex)"><input id=hpa placeholder="адрес поля, которое нужно (hex)">
 <div class=grid3><select id=hpd><option>1</option><option selected>2</option><option>3</option><option>4</option></select><select id=hpn><option value=256>окно 0x100</option><option value=512 selected>окно 0x200</option><option value=1024>окно 0x400</option></select><button onclick="hPath()">Искать</button></div>
 <div class=grid3><select id=hpk><option value="mob.f">mob.f</option><option value="block.f">block.f</option><option value="player.f">player.f</option></select><input id=hpl placeholder="название"><select id=hpt><option>float</option><option>int</option><option>byte</option><option>bool</option><option>str</option><option>hex</option></select></div>
-<small>Если знаешь адрес, где начинается моб, и адрес его HP, эта вкладка найдёт, через какие ссылки и смещения от первого дойти до второго. Результат пишется в настройки World кнопкой у строки.</small></div>
+</div>
 <small id=hst></small><div id=hres></div></div>
 
 </div>
@@ -3503,7 +3539,7 @@ aside .lg{color:#fff}
 <div class=grid3><select id=dxf><option value=all>все classes</option></select><select id=dxm><option value=sub>содержит</option><option value=start>начинается</option><option value=exact>точно</option></select><select id=dxc><option value=1>Aa = aa</option><option value=0>Aa ≠ aa</option></select></div>
 <button onclick="dexFind()"><svg class=ic><use href="#i-search"/></svg>Найти</button>
 <small id=dxs></small><div id=dxr></div>
-<small>Ищет в Java-части игры (внутри APK): имена классов и методов, текстовые константы. Нажми на результат: покажет соседние строки.</small></div></div>
+</div></div>
 
 <div class=pg id=pl style="display:none">
 <div class=card><h3><svg class=ic><use href="#i-lib"/></svg>Библиотека для патчинга</h3>
@@ -3511,12 +3547,12 @@ aside .lg{color:#fff}
 <div id=lpick style="display:none">
 <div class=seg style="margin:5px 0"><button id=lgm class=on onclick="libGrp('m')">Minecraft</button><button id=lgc onclick="libGrp('c')">Кастомные</button><button id=lgo onclick="libGrp('o')">Другое</button></div>
 <small id=lnote></small><div id=ll></div></div>
-<small>«Minecraft» — библиотеки самой игры, «Кастомные» — чужие .so из папки игры (моды, загрузчики, эта панель), «Другое» — система, графика, звук. Все вкладки Lib (хекс, патчи, сигнатуры, строки) работают с выбранной библиотекой.</small></div>
+</div>
 <details class=card open><summary><svg class=ic><use href="#i-hex"/></svg>Константы в коде<svg class=ic><use href="#i-plus"/></svg></summary><div>
 <input id=cv placeholder="число (например 13 или 0xD)"><input id=cv2 placeholder="второе число рядом (необязательно)">
 <input id=cw placeholder="окно, байт (по умолч. 768)">
 <button onclick="call('constfind',{v:v('cv'),v2:v('cv2'),w:v('cw')||768,max:60})"><svg class=ic><use href="#i-search"/></svg>Найти в коде</button>
-<small>Ищет movs/cmp/movw с этим числом. Со вторым числом — только места, где оба рядом (одна функция).</small></div></details>
+</div></details>
 <details class=card><summary><svg class=ic><use href="#i-info"/></svg>Инфо / строки / сигнатуры<svg class=ic><use href="#i-plus"/></svg></summary><div>
 <button class=s onclick="call('info',{})"><svg class=ic><use href="#i-info"/></svg>База и сегменты</button>
 <input id=ss placeholder="строка (viewdistance)"><select id=si><option value=1>без учёта регистра</option><option value=0>с учётом</option></select>
@@ -3545,7 +3581,7 @@ aside .lg{color:#fff}
 <input id=sq placeholder="часть имени, например destroyBlock или attack">
 <div class=row><select id=sk><option value=0>только функции</option><option value=1>и переменные</option></select><button onclick="symFind()"><svg class=ic><use href="#i-search"/></svg>Найти</button></div>
 <small id=sys></small><div id=syr></div>
-<small>Работает, если библиотека экспортирует имена функций. Нажми на результат: смещение подставится в поля хука, патча и дизассемблера. T — Thumb, A — ARM (хукаются оба, режим выбирается в блоке «Хуки»), D — переменная.</small></div></details>
+</div></details>
 <details class=card><summary><svg class=ic><use href="#i-plug"/></svg>Хуки (нужен Dobby)<svg class=ic><use href="#i-plus"/></svg></summary><div>
 <input id=ka placeholder="смещение функции, hex"><select id=kt><option value=auto>Thumb/ARM: авто</option><option value=thumb>Thumb</option><option value=arm>ARM</option></select><select id=km><option value=log>лог вызовов</option><option value=ret>вернуть значение</option><option value=set>подменить результат</option><option value=arg>подменить аргумент</option><option value=area>слом вокруг (на destroyBlock)</option></select>
 <div class=row><input id=kv placeholder="значение, hex"><input id=kn placeholder="№ аргумента 0–7" inputmode=numeric></div>
@@ -3554,7 +3590,7 @@ aside .lg{color:#fff}
 <div class=grid2><button class=s onclick="hkLive(this)"><svg class=ic><use href="#i-look"/></svg>Живой список</button><button class=s onclick="call('hookset',{id:v('ki'),reset:1})"><svg class=ic><use href="#i-reset"/></svg>Сбросить счётчики</button></div>
 <div id=hkl class=lv style="white-space:pre-wrap;display:none;color:var(--dim)"></div>
 <div class=grid3><button class=s onclick="call('hooksave',{})">Сохранить</button><button class=s onclick="call('hookload',{})">Применить сохр.</button><button class=d onclick="call('hookclear',{})">Удалить сохр.</button></div>
-<small>лог — считает вызовы, показывает аргументы a0–a7 и разные «this» (a0): так находятся адреса объектов, потом Mem → Соседи. ret — функция сразу возвращает значение. set — результат оригинала заменяется. арг — оригинал вызывается, но аргумент № заменяется на значение (float как hex: 170.0 = 432A0000). слом вокруг — ставь на GameMode::destroyBlock, в «значение» пиши радиус: 1 (3×3×3) или 2 (5×5×5). Сломал один блок — оригинал вызывается ещё для соседних. Сохранённые хуки ставятся при старте, только если байты функции те же.</small></div></details>
+</div></details>
 </div>
 
 <div class=pg id=pf style="display:none">
@@ -3579,13 +3615,13 @@ aside .lg{color:#fff}
 <button class=d onclick="call('rollall',{})"><svg class=ic><use href="#i-undo"/></svg>Откатить ВСЁ (патчи, заморозки, сохранённое)</button>
 <button class=s onclick="call('unlock',{})"><svg class=ic><use href="#i-unlock"/></svg>Снять блокировку после краша</button>
 <button class=s onclick="call('reenable',{})"><svg class=ic><use href="#i-reset"/></svg>Вернуть отключённые патчи (.disabled)</button>
-<small>Если игра вылетает при запуске: открой панель сразу после старта и нажми «Откатить всё».</small></div>
+<small>Вылет при старте: открой панель и нажми «Откатить всё».</small></div>
 </div>
 
 <div class=pg id=pt style="display:none">
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Functions second menu</h3>
 <div class=seg id=pcseg><button class=on onclick="pcSet('off')">OFF</button><button onclick="pcSet('pc')">pc</button></div>
-<small>OFF: только обычная вкладка «Функции» (Classic). pc: отдельное меню в стиле читклиента. Категории — красные окна, которые можно двигать, клик по функции включает её, стрелка справа открывает настройки. В левой колонке появится вкладка F; оверлей-кнопка F поверх игры включается через FMenu.java.</small></div>
+<small>OFF — Classic, pc — меню в стиле читклиента.</small></div>
 <div class=card><h3><svg class=ic><use href="#i-palette"/></svg>Пресеты</h3><div class=pre>
 <button onclick="preset('#85775a','#12141c','#1a1d29','#f0b429')">Asteria</button>
 <button onclick="preset('#4f6bff','#0b0d12','#151922','#7dd3fc')">Neon</button>
@@ -3849,6 +3885,10 @@ let PL=0;
 async function plInit(){plUi(await api('place',{on:2}))}
 async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('plsl')});syncAll()}
 function plGo(){plSend(PL?0:1)}
+let FP=0;
+function fpUi(t){const a=t.trim().split(' ');FP=a[0]=='1'?1:0;document.getElementById('fps').textContent=FP?'FPS '+a[1]+' · худший кадр '+a[2]+' мс':'выключен';document.getElementById('fpsw').className='sw '+(FP?'on':'')}
+async function fpGo(){const t=await call('fps',{on:FP?0:1});if(/^[01] /.test(t))fpUi(t)}
+setInterval(async()=>{if(FP&&!document.hidden)fpUi(await api('fps',{on:2}))},1000);
 let VM=0;
 function vmUi(t){const a=t.trim().split(' ');VM=a[0]=='1'?1:0;if(VM){document.getElementById('vmm').value=a[1];document.getElementById('vmr').value=a[2]}document.getElementById('vms').textContent=(VM?'включено: '+(a[1]=='g'?'Global':'Local R'+a[2]):'выключено')+' · типов: '+a[4]+(a[3]=='1'?' · запоминаю':'')+(VM||a[3]=='1'?'\nслом: '+a[5]+' · блок: '+a[6]+' · доп. снято: '+a[8]+'\nпоследний блок: '+a.slice(10).join(' '):'');document.getElementById('vmsw').className='sw '+(VM?'on':'');document.getElementById('vml').textContent='Запомнить дерево: '+(a[3]=='1'?'вкл':'выкл');document.getElementById('vmv').textContent='Серверный режим: '+(a[9]=='1'?'вкл':'выкл')}
 async function vmInit(){vmUi(await api('vein',{on:2}))}
@@ -3856,6 +3896,7 @@ async function vmSend(on){await call('vein',{on:on,m:v('vmm'),r:v('vmr')});syncA
 function vmGo(){vmSend(VM?0:1)}
 async function vmLearn(){const l=document.getElementById('vml').textContent.endsWith('вкл')?0:1;await call('vein',{learn:l});syncAll()}
 async function vmSv(){const l=document.getElementById('vmv').textContent.endsWith('вкл')?0:1;await call('vein',{sv:l});syncAll()}
+async function fnSave(){await call('fnsave',{n:v('fnn')});window.FLC='';fnl()}
 async function vmClear(){await call('vein',{clear:1});syncAll()}
 let ZM=0;
 async function zoomT(){ZM=ZM?0:1;await call('csapply',{s:'fov',v:ZM?30:(v('r_fov')||70)});document.getElementById('zmb').textContent='Зум: '+(ZM?'вкл (30)':'выкл');slRefresh()}
@@ -3876,7 +3917,7 @@ function pcClose(){document.getElementById('pcf').style.display='none'}
 window.addEventListener('message',e=>{if(e.data==='pcclose')pcClose()});
 function plP(w,h){document.getElementById('plw').value=w;document.getElementById('plh').value=h;if(PL)plSend(1)}
 function azP(w,h,d){document.getElementById('azw').value=w;document.getElementById('azh').value=h;document.getElementById('azd').value=d;if(AZ)azSend(1)}
-async function syncAll(){try{await Promise.all([azInit(),plInit(),vmInit()]);if(document.getElementById('fl').offsetParent!==null)fnl()}catch(e){}}
+async function syncAll(){try{const p=(await api('state')).split('\x1e');azUi(p[0]);plUi(p[1]);vmUi(p[2]);if(p[7])fpUi(p[7]);if(document.getElementById('fl').offsetParent!==null&&p[6]!==window.FLC)fnl()}catch(e){}}
 setInterval(()=>{if(!document.hidden&&document.getElementById('vms').offsetParent!==null)syncAll()},3000);api('warm');fnl();libLoad();slotInit();zSet();azInit();plInit();vmInit();prl();pcInit();
 </script></body></html>)MGG";
 
@@ -3942,13 +3983,14 @@ html.fm.tb #gear{top:44px}
 const QS=new URLSearchParams(location.search),T=QS.get('t')||'',EMB=QS.get('embed')=='1',FM=QS.get('fm')=='1';
 if(FM)document.documentElement.classList.add('fm');
 function rep(){if(!(FM&&window.MGGJ&&MGGJ.rects))return;const r=[],k=window.devicePixelRatio||1,add=el=>{if(!el)return;const b=el.getBoundingClientRect();if(b.width>0&&b.height>0)r.push((b.left*k).toFixed(1),(b.top*k).toFixed(1),(b.width*k).toFixed(1),(b.height*k).toFixed(1))};
- for(const c in WINS)add(WINS[c].w);add($('gear'));if(document.documentElement.classList.contains('tb'))add($('bar'));MGGJ.rects(r.join(','))}
+ for(const c in WINS)add(WINS[c].w);add($('gear'));if(document.documentElement.classList.contains('tb'))add($('bar'));const sg=r.join(',');if(sg===LR&&++LC%10)return;LR=sg;MGGJ.rects(sg)}
+let LR='',LC=0;
 const $=id=>document.getElementById(id);
 const LS=(k,d)=>{try{const x=JSON.parse(localStorage.getItem(k));return x==null?d:x}catch(e){return d}};
 const SV=(k,x)=>{try{localStorage.setItem(k,JSON.stringify(x))}catch(e){}};
 let UI=Object.assign({zm:innerWidth<520?.7:1,a:.88,hd:'#c4262e',keep:0},LS('mggPcUi',{}));
 let POS=LS('mggPcPos',{}),COL=LS('mggPcCol',{}),OPN=LS('mggPcOpen',{}),VAL=LS('mggPcVal',{});
-const S={zone:'0',place:'0',fov:'',chunk:'',pre:{},fn:[]};
+const S={zone:'0',place:'0',vein:'0',fps:'0 0 0',fov:'',chunk:'',pre:{},fn:[]};
 let ZM=0,FNSIG='',ROW={},NOTES=[],WINS={},ZI=1,INF={};
 async function api(p,o){const q=new URLSearchParams(o||{});q.set('t',T);try{return await(await fetch('/api/'+p+'?'+q)).text()}catch(e){return 'ошибка связи'}}
 function log(t){$('log').textContent=String(t).trim()}
@@ -3964,13 +4006,17 @@ const MODS=[
 {c:'Мир',id:'md',n:'Multiple destroy',st:()=>S.zone.startsWith('1')?1:0,sub:()=>S.zone.startsWith('1')?S.zone.trim().split(' ').slice(1).join('x'):'',
  tg:on=>call('zone',on?{on:1,w:gv('md','w'),h:gv('md','h'),d:gv('md','d')}:{on:0}),live:1,
  set:[{id:'w',l:'Ш',t:'sel',o:N19,d:3},{id:'h',l:'В',t:'sel',o:N19,d:3},{id:'d',l:'Г',t:'sel',o:[1,2,3,4,5],d:1},
- {t:'btns',b:[['1x1',{w:1,h:1,d:1}],['3x2',{w:3,h:2,d:1}],['3x3',{w:3,h:3,d:1}],['5x5',{w:5,h:5,d:1}],['3x3x3',{w:3,h:3,d:3}]]},
- {t:'note',x:'Только локальный мир. Ш × В в плоскости грани, Г вглубь. Адрес destroyBlock ищется сам.'}]},
+ {t:'btns',b:[['1x1',{w:1,h:1,d:1}],['3x2',{w:3,h:2,d:1}],['3x3',{w:3,h:3,d:1}],['5x5',{w:5,h:5,d:1}],['3x3x3',{w:3,h:3,d:3}]]}]},
 {c:'Мир',id:'mp',n:'Multiple place',st:()=>S.place.startsWith('1')?1:0,sub:()=>S.place.startsWith('1')?S.place.trim().split(' ').slice(1).join('x'):'',
  tg:on=>call('place',on?{on:1,w:gv('mp','w'),h:gv('mp','h'),s:gv('mp','s')}:{on:0}),live:1,
  set:[{id:'w',l:'Ш',t:'sel',o:N19,d:3},{id:'h',l:'В',t:'sel',o:N19,d:3},{id:'s',l:'слот',t:'sel',o:[6,7,8],d:7},
- {t:'btns',b:[['3x1',{w:3,h:1}],['3x3',{w:3,h:3}],['5x5',{w:5,h:5}],['9x9',{w:9,h:9}]]},
- {t:'note',x:'Ставит пластину вокруг блока. Если не ставит: слот 6 или 8. Глубины нет.'}]},
+ {t:'btns',b:[['3x1',{w:3,h:1}],['3x3',{w:3,h:3}],['5x5',{w:5,h:5}],['9x9',{w:9,h:9}]]}]},
+{c:'Мир',id:'vm',n:'Vein miner',st:()=>S.vein.startsWith('1')?1:0,sub:()=>{const a=S.vein.trim().split(' ');return a[0]=='1'?(a[1]=='g'?'Global':'Local R'+a[2]):''},
+ tg:on=>call('vein',on?{on:1,m:gv('vm','m'),r:gv('vm','r')}:{on:0}),live:1,
+ set:[{id:'m',l:'режим',t:'sel',o:[['l','Local'],['g','Global']],d:'l'},{id:'r',l:'R',t:'sel',o:[2,4,6,8,12,16],d:6},
+ {t:'btns',b:[['Запомнить дерево',()=>call('vein',{learn:1})],['Стоп',()=>call('vein',{learn:0})],['Сбросить',()=>call('vein',{clear:1})]]},
+ {t:'btns',b:[['Сервер вкл',()=>call('vein',{sv:1})],['Сервер выкл',()=>call('vein',{sv:0})],['Статус',()=>call('vein',{on:2})]]},
+ {t:'btns',b:[['Записать добычу',()=>call('vein',{probe:1})],['Показать запись',()=>call('vein',{probe:2})]]}]},
 preMod('Мир','timefreeze','Заморозка времени','0'),
 preMod('Мир','weather','Погода: заморозка','0'),
 preMod('Игрок','reach','Reach','7.0'),
@@ -3980,29 +4026,28 @@ preMod('Игрок','noclip','Noclip','1'),
 {c:'Камера',id:'fov',n:'FOV changer',st:()=>S.fov.includes('заморожено')&&!ZM?1:0,sub:()=>S.fov.startsWith('не привязано')?'не привязано':'',
  tg:on=>call(on?'csapply':'csstop',{s:'fov',v:gv('fov','v')}),live:1,
  set:[{id:'v',l:'FOV',t:'in',d:'70'},{id:'a',l:'адрес',t:'in',d:'',ph:'hex для привязки'},
- {t:'btns',b:[['Привязать',()=>call('csbind',{s:'fov',a:gv('fov','a')})],['Статус',()=>call('csinfo',{s:'fov'})]]},
- {t:'note',x:'Mem: найди FOV как float, смени в настройках, сузь, впиши адрес и «Привязать». Зажим 30–110 снимается в «Лимиты».'}]},
+ {t:'btns',b:[['Привязать',()=>call('csbind',{s:'fov',a:gv('fov','a')})],['Статус',()=>call('csinfo',{s:'fov'})]]}]},
 {c:'Камера',id:'zoom',n:'Зум',st:()=>ZM?1:0,sub:()=>ZM?gv('zoom','v'):'',
  tg:async on=>{ZM=on?1:0;return call('csapply',{s:'fov',v:on?gv('zoom','v'):gv('fov','v')})},live:1,
- set:[{id:'v',l:'FOV зума',t:'in',d:'30'},{t:'note',x:'Игра зажимает FOV снизу на 30. Ниже получится после снятия лимита. Нужна привязка FOV.'}]},
+ set:[{id:'v',l:'FOV зума',t:'in',d:'30'}]},
 {c:'Камера',id:'chunk',n:'Чанки',st:()=>S.chunk.includes('заморожено')?1:0,sub:()=>S.chunk.startsWith('не привязано')?'не привязано':'',
  tg:on=>call(on?'csapply':'csstop',{s:'chunk',v:gv('chunk','v')}),live:1,
  set:[{id:'v',l:'чанков',t:'in',d:'16'},{id:'a',l:'адрес',t:'in',d:'',ph:'hex для привязки'},
- {t:'btns',b:[['Привязать',()=>call('csbind',{s:'chunk',a:gv('chunk','a')})],['Статус',()=>call('csinfo',{s:'chunk'})]]},
- {t:'note',x:'1–96. В настройках UI может показывать другое число, а в игре дальность будет такой.'}]},
+ {t:'btns',b:[['Привязать',()=>call('csbind',{s:'chunk',a:gv('chunk','a')})],['Статус',()=>call('csinfo',{s:'chunk'})]]}]},
 preMod('Камера','vibrant','Vibrant Visuals','1'),
 preMod('Камера','viewdist','Лимит чанков (хук)','96'),
 {c:'Система',id:'lim',n:'Лимиты (константы)',k:'set',
  set:[{id:'f1',l:'число 1',t:'in',d:'30'},{id:'f2',l:'число 2',t:'in',d:'110'},{id:'t',l:'тип',t:'sel',o:[['f','float'],['i','int']],d:'f'},
  {t:'btns',b:[['Найти пару',()=>call('fpair',{f1:gv('lim','f1'),f2:gv('lim','f2'),t:gv('lim','t')})],['Только число 1',()=>call('fpair',{f1:gv('lim','f1'),t:gv('lim','t')})]]},
  {id:'a',l:'адрес',t:'in',d:'',ph:'hex из списка'},{id:'n',l:'новое',t:'in',d:''},
- {t:'btns',b:[['Применить',()=>call('fset',{a:gv('lim','a'),f:gv('lim','n'),t:gv('lim','t'),k:0})],['Запомнить',()=>call('fset',{a:gv('lim','a'),f:gv('lim','n'),t:gv('lim','t'),k:1})],['Откат',()=>call('undo',{a:gv('lim','a')})]]},
- {t:'note',x:'По умолчанию ищет зажим FOV (30 и 110 рядом). Для чанков тип int и числа из своих находок. Литерал общий для всех мест, где он читается.'}]},
+ {t:'btns',b:[['Применить',()=>call('fset',{a:gv('lim','a'),f:gv('lim','n'),t:gv('lim','t'),k:0})],['Запомнить',()=>call('fset',{a:gv('lim','a'),f:gv('lim','n'),t:gv('lim','t'),k:1})],['Откат',()=>call('undo',{a:gv('lim','a')})]]}]},
+{c:'Система',id:'fps',n:'FPS-монитор',st:()=>S.fps.startsWith('1')?1:0,sub:()=>{const a=S.fps.split(' ');return a[0]=='1'?'FPS '+a[1]+' · худший '+a[2]+' мс':''},
+ tg:on=>call('fps',{on:on?1:0}),live:1},
 {c:'Система',id:'gms',n:'Слоты GameMode',k:'act',run:()=>call('gmslots',{n:40})},
 {c:'Система',id:'hk',n:'Хуки и патчи',k:'set',
- set:[{t:'btns',b:[['Список хуков',()=>call('hooks',{})],['Запомнить',()=>call('hooksave',{})],['Загрузить',()=>call('hookload',{})]]},
- {t:'btns',b:[['Удалить сохранённые',()=>call('hookclear',{})],['Патчи сессии',()=>call('patches',{})],['Сохранённые патчи',()=>call('saved',{})]]},
- {t:'note',x:'Запомненные хуки ставятся сами при старте игры, если байты функции те же.'}]}
+ set:[{id:'fnn',l:'имя функции',t:'in',d:'Грани'},{t:'btns',b:[['Патчи → функция',()=>call('fnsave',{n:gv('hk','fnn')}).then(refresh)]]},
+ {t:'btns',b:[['Список хуков',()=>call('hooks',{})],['Запомнить',()=>call('hooksave',{})],['Загрузить',()=>call('hookload',{})]]},
+ {t:'btns',b:[['Удалить сохранённые',()=>call('hookclear',{})],['Патчи сессии',()=>call('patches',{})],['Сохранённые патчи',()=>call('saved',{})]]}]}
 ];
 const CATS=['Мир','Игрок','Камера','Global','Система'];
 const DEF={};for(const m of MODS){DEF[m.id]={};for(const f of m.set||[])if(f.id)DEF[m.id][f.id]=f.d==null?'':f.d}
@@ -4064,10 +4109,10 @@ function applySearch(){const q=$('q').value.trim().toLowerCase();
   for(const m of o.ms){const r=ROW[m.id],ok=!q||m.n.toLowerCase().includes(q);r.el.style.display=ok?'':'none';if(r.set)r.set.style.display=ok?'':'none';if(r.info)r.info.style.display=ok?'':'none';if(ok)any=true}
   o.w.style.display=any?'':'none';if(q&&any)o.body.hidden=false;else if(!q)o.body.hidden=!!COL[c]}}
 async function refresh(){
- const [z,p,pl,f,ch,fl]=await Promise.all([api('zone',{on:2}),api('place',{on:2}),api('prelist'),api('csst',{s:'fov'}),api('csst',{s:'chunk'}),api('fnlist')]);
- S.zone=z.trim()||'0';S.place=p.trim()||'0';S.fov=f;S.chunk=ch;S.pre={};
- for(const ln of pl.trim().split('\n')){const c=ln.split('\t');if(c.length>=7)S.pre[c[0]]={on:c[2]=='1',ds:c[3],dv:c[4],off:c[5],hint:c[6]}}
- const rows=[];if(!fl.startsWith('пусто')&&fl.indexOf('\t')>=0)for(const ln of fl.trim().split('\n')){const c=ln.split('\t');if(c.length>=3)rows.push({n:c[0],st:c[1],c:c[2]})}
+ const p=(await api('state')).split('\x1e');
+ S.zone=(p[0]||'').trim()||'0';S.place=(p[1]||'').trim()||'0';S.vein=(p[2]||'').trim()||'0';S.fps=(p[7]||'').trim()||'0 0 0';S.fov=p[4]||'';S.chunk=p[5]||'';S.pre={};
+ for(const ln of (p[3]||'').trim().split('\n')){const c=ln.split('\t');if(c.length>=7)S.pre[c[0]]={on:c[2]=='1',ds:c[3],dv:c[4],off:c[5],hint:c[6]}}
+ const fl=p[6]||'',rows=[];if(!fl.startsWith('пусто')&&fl.indexOf('\t')>=0)for(const ln of fl.trim().split('\n')){const c=ln.split('\t');if(c.length>=3)rows.push({n:c[0],st:c[1],c:c[2]})}
  const sig=JSON.stringify(rows.map(r=>r.n+r.st));S.fn=rows;if(sig!==FNSIG||!Object.keys(WINS).length){FNSIG=sig;build()}else paint()}
 function ui(){const R=document.documentElement.style;R.setProperty('--zm',UI.zm);R.setProperty('--a',UI.a);R.setProperty('--hd',UI.hd);$('hdc').value=UI.hd;$('keep').checked=!!UI.keep;SV('mggPcUi',UI)}
 $('zm1').onclick=()=>{UI.zm=Math.max(.6,+(UI.zm-.1).toFixed(2));ui()};
@@ -4083,12 +4128,176 @@ $('q').oninput=()=>{applySearch();rep()};
 $('gear').onclick=()=>{document.documentElement.classList.toggle('tb');rep()};
 addEventListener('resize',()=>{autoPlace();rep()});setInterval(rep,500);
 if(EMB){$('cls').hidden=false;$('cls').onclick=()=>parent.postMessage('pcclose','*')}
-ui();refresh();setInterval(()=>{if(!document.hidden)refresh()},5000);
+ui();refresh();setInterval(async()=>{if(!document.hidden&&S.fps.startsWith('1')){S.fps=(await api('fps',{on:2})).trim();paint()}},1000);setInterval(()=>{if(!document.hidden)refresh()},5000);
 </script></body></html>
 )MGP";
 
 
+// ---------------------------------------------------------------- FPS-монитор: хук eglSwapBuffers (имя экспортирует libEGL, символы игры не нужны)
+#ifdef MGG_HAS_DOBBY
+#include <dlfcn.h>
+#include <ctime>
+static uintptr_t (*g_swapOrig)(void *, void *) = nullptr;
+static std::atomic<int> g_fpsOn{0};
+static std::atomic<long long> g_fpsLast{0}, g_fpsWin{0};
+static std::atomic<uint32_t> g_fpsFrames{0}, g_fpsWorst{0}, g_fpsShown{0}, g_fpsShownWorst{0};
+typedef unsigned int (*IntervalFn)(void *, int);
+// диагностика узкого места: копится в том же хуке, что и FPS-монитор
+static IntervalFn g_interval = nullptr;
+static std::mutex g_diagMu;
+static std::vector<float> g_frameMs;
+static double g_cpuSum = 0, g_swapSum = 0, g_lastWall = 0, g_lastCpu = 0, g_winStart = 0;
+static int g_diagTid = 0;
+static std::atomic<int> g_diagOn{0}, g_wantInterval{-1};
+static double clockMs(clockid_t c) { timespec t; clock_gettime(c, &t); return t.tv_sec * 1000.0 + t.tv_nsec / 1e6; }
+static uintptr_t swapHook(void *d, void *s) {
+    if (g_fpsOn.load(std::memory_order_relaxed)) {
+        long long now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        long long last = g_fpsLast.exchange(now);
+        if (last) { uint32_t ms = (uint32_t)((now - last) / 1000); if (ms > g_fpsWorst.load()) g_fpsWorst = ms; }
+        g_fpsFrames++;
+        long long w = g_fpsWin.load();
+        if (!w) { g_fpsWin = now; w = now; }
+        if (now - w >= 1000000) {                                     // окно ~1 с
+            g_fpsShown = (uint32_t)((double)g_fpsFrames.load() * 1e6 / (double)(now - w) + 0.5);
+            g_fpsShownWorst = g_fpsWorst.load(); g_fpsFrames = 0; g_fpsWorst = 0; g_fpsWin = now;
+        }
+    }
+    int wi = g_wantInterval.load();                       // eglSwapInterval действует только из потока рендера
+    if (wi >= 0 && g_interval) g_interval(d, wi);
+    if (!g_diagOn.load(std::memory_order_relaxed)) return g_swapOrig(d, s);
+    double w0 = clockMs(CLOCK_MONOTONIC), c0 = clockMs(CLOCK_THREAD_CPUTIME_ID);
+    uintptr_t r = g_swapOrig(d, s);
+    double w1 = clockMs(CLOCK_MONOTONIC);
+    std::lock_guard<std::mutex> lk(g_diagMu);
+    int tid = (int)gettid();
+    if (!g_diagTid) g_diagTid = tid;
+    if (tid != g_diagTid) return r;
+    if (g_lastWall > 0 && g_frameMs.size() < 20000) {
+        g_frameMs.push_back((float)(w0 - g_lastWall));
+        g_cpuSum += c0 - g_lastCpu;
+        g_swapSum += w1 - w0;
+    }
+    g_lastWall = w0; g_lastCpu = c0;
+    return r;
+}
+static bool fpsItUnsafe(uintptr_t fn) {                              // Thumb-функция с IT-блоком в начале: Dobby переносит её неверно
+    if (!(fn & 1)) return false;
+    uintptr_t a = fn & ~(uintptr_t)1;
+    for (size_t k = 0; k < 10; ) {
+        uint16_t h; if (!guarded(&h, (const void *)(a + k), 2)) return false;
+        if ((h & 0xFF00) == 0xBF00 && (h & 0xF)) return true;
+        k += (h >> 11) >= 0x1D ? 4 : 2;
+    }
+    return false;
+}
+#endif
+static Str fpsRoute(const Params &q) {                               // on=1 включить, on=0 выключить, on=2 статус: "<вкл> <fps> <худший кадр, мс>"
+    Str on = P(q, "on", "2");
+#ifdef MGG_HAS_DOBBY
+    if (on == "1") {
+        if (!g_swapOrig) {
+            void *sym = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
+            if (!sym) { void *h = dlopen("libEGL.so", RTLD_NOW); if (h) sym = dlsym(h, "eglSwapBuffers"); }
+            if (!sym) return "eglSwapBuffers не найден\n";
+            if (fpsItUnsafe((uintptr_t)sym)) return "eglSwapBuffers начинается с IT-блока: хук небезопасен\n";
+            int rc = MGG_HOOK(sym, swapHook, &g_swapOrig);
+            if (rc != 0) { g_swapOrig = nullptr; return "Dobby вернул ошибку " + std::to_string(rc) + "\n"; }
+        }
+        g_fpsLast = 0; g_fpsWin = 0; g_fpsFrames = 0; g_fpsWorst = 0; g_fpsShown = 0; g_fpsShownWorst = 0;
+        g_fpsOn = 1;
+    } else if (on == "0") g_fpsOn = 0;
+    return Str(g_fpsOn ? "1 " : "0 ") + std::to_string(g_fpsShown.load()) + " " + std::to_string(g_fpsShownWorst.load()) + "\n";
+#else
+    (void)on; return "0 0 0\n";
+#endif
+}
+
+#ifdef MGG_HAS_DOBBY
+// имя потока и его процессорное время (в тиках)
+static std::map<int, std::pair<Str, long>> threadTimes() {
+    std::map<int, std::pair<Str, long>> m;
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return m;
+    while (dirent *e = readdir(d)) {
+        int tid = atoi(e->d_name);
+        if (tid <= 0) continue;
+        FILE *f = fopen(("/proc/self/task/" + Str(e->d_name) + "/stat").c_str(), "r");
+        if (!f) continue;
+        char buf[512] = {0};
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        char *a = strchr(buf, '('), *b = strrchr(buf, ')');
+        unsigned long ut = 0, st = 0;
+        if (n && a && b && b > a && sscanf(b + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2)
+            m[tid] = {Str(a + 1, b), (long)(ut + st)};
+    }
+    closedir(d);
+    return m;
+}
+
+static Str fpsDiag(const Params &q) {
+    static std::mutex mu;
+    static std::map<int, std::pair<Str, long>> prev;
+    std::lock_guard<std::mutex> one(mu);
+    Str si = P(q, "si");
+    Str st = fpsRoute(Params{{"on", g_fpsOn ? "2" : "1"}});          // ставит хук, если его ещё нет
+    if (!g_swapOrig) return st;
+    if (!g_interval) { void *h = dlopen("libEGL.so", RTLD_NOW); if (h) g_interval = (IntervalFn)dlsym(h, "eglSwapInterval"); }
+    if (si == "0" || si == "1") { g_wantInterval = atoi(si.c_str()); return "vsync: запрос " + si + " принят\n"; }
+    if (!g_diagOn) {
+        {
+            std::lock_guard<std::mutex> lk(g_diagMu);
+            g_frameMs.clear(); g_cpuSum = g_swapSum = g_lastWall = 0; g_diagTid = 0;
+            g_winStart = clockMs(CLOCK_MONOTONIC);
+        }
+        prev = threadTimes();
+        g_diagOn = 1;
+        return "замер включён. Поиграй 20 секунд и нажми ещё раз.\n";
+    }
+    g_diagOn = 0;
+    std::vector<float> v; double cpu, swp, start; int tid;
+    {
+        std::lock_guard<std::mutex> lk(g_diagMu);
+        v.swap(g_frameMs);
+        cpu = g_cpuSum; swp = g_swapSum; tid = g_diagTid; start = g_winStart;
+        g_cpuSum = g_swapSum = g_lastWall = 0; g_diagTid = 0;
+        g_winStart = clockMs(CLOCK_MONOTONIC);
+    }
+    auto now = threadTimes();
+    double win = (clockMs(CLOCK_MONOTONIC) - start) / 1000.0;
+    if (v.empty()) { prev = now; return "кадров не поймано: eglSwapBuffers не вызывается (возможно, игра на Vulkan)\n"; }
+    double sum = 0; for (float x : v) sum += x;
+    std::sort(v.begin(), v.end());
+    double avg = sum / v.size();
+    char b[400];
+    snprintf(b, sizeof b, "кадров: %zu за %.1f с\nFPS средний: %.1f\nкадр: %.1f мс, 99%%: %.1f мс\nCPU потока рендера: %.1f мс/кадр\nвнутри swap: %.1f мс/кадр\nпоток рендера: %d, vsync-запрос: %d\n",
+             v.size(), win, 1000.0 / avg, avg, (double)v[(v.size() - 1) * 99 / 100], cpu / v.size(), swp / v.size(), tid, g_wantInterval.load());
+    Str o = b;
+    std::vector<std::pair<long, int>> top;
+    for (auto &kv : now) {
+        auto it = prev.find(kv.first);
+        if (it != prev.end()) top.push_back({kv.second.second - it->second.second, kv.first});
+    }
+    std::sort(top.rbegin(), top.rend());
+    double hz = (double)sysconf(_SC_CLK_TCK);
+    o += "самые загруженные потоки (% одного ядра):\n";
+    for (size_t i = 0; i < top.size() && i < 6; i++) {
+        snprintf(b, sizeof b, "  %3.0f%%  %s (%d)\n", 100.0 * top[i].first / hz / (win > 0 ? win : 1), now[top[i].second].first.c_str(), top[i].second);
+        o += b;
+    }
+    snprintf(b, sizeof b, "ядер: %ld\n", sysconf(_SC_NPROCESSORS_CONF));
+    o += b;
+    prev = now;
+    return o;
+}
+#else
+static Str fpsDiag(const Params &) { return "сборка без Dobby: замер недоступен\n"; }
+#endif
+
 static Str route(const Str &path, const Params &q) {
+    if (path == "fpsdiag") return fpsDiag(q);
+    if (path == "fps") return fpsRoute(q);                             // без g_mu и без образа библиотеки: опрос раз в секунду не ждёт долгие команды
     std::lock_guard<std::mutex> lk(g_mu);
     if (path == "ls" || path == "cat" || path == "grep" || path == "setkey" || path == "freplace" || path == "frestore") return fileRoute(path, q);
     if (path == "mscan" || path == "mnext" || path == "mlist" || path == "mreset" || path == "mset" || path == "mdump" || path == "mfreeze" || path == "mfrlist" || path == "munfreeze" || path == "mwatch" || path == "mwlog" || path == "mwstop") return memRoute(path, q);
@@ -4102,7 +4311,7 @@ static Str route(const Str &path, const Params &q) {
     if (path == "wcfg") return worldCfg();
     { Str ho; if (helperRoute(path, q, ho)) return ho; }
     Img im;
-    if (!loadImg(im)) return "библиотека " + g_lib + " не найдена в /proc/self/maps (выбери другую во вкладке Lib)\n";
+    if (!loadImgFast(im)) return "библиотека " + g_lib + " не найдена в /proc/self/maps (выбери другую во вкладке Lib)\n";
     uintptr_t a = 0;
 #ifdef MGG_HAS_DOBBY
     if (path == "warm") { std::thread([im]() { Str w; gmVtable(im, w); }).detach(); return "ok\n"; }
@@ -4284,6 +4493,27 @@ static Str route(const Str &path, const Params &q) {
         if (!P(q, "learn").empty()) { g_vein.learn = P(q, "learn") == "1"; return g_vein.learn ? "запоминаю: сломай по одному бревну каждой породы, затем выключи\n" : "запоминание выключено, типов: " + std::to_string(g_vein.trees.size()) + "\n"; }
         if (!P(q, "sv").empty()) { g_vein.sv = P(q, "sv") == "1"; return g_vein.sv ? "серверный режим: вкл (start/stop для каждого блока)\n" : "серверный режим: выкл\n"; }
         if (!P(q, "any").empty()) { g_vein.any = P(q, "any") == "1"; return g_vein.any ? "режим «любой блок» (проверка!)\n" : "режим «любой блок» выключен\n"; }
+        if (!P(q, "probe").empty()) {                                  // probe=1 запись вкл (слоты 2,3,4,5), probe=2 показать запись, probe=0 выкл
+            Str pv = P(q, "probe");
+            if (pv == "2") {
+                std::lock_guard<std::mutex> lk(g_prMx); Str o = "запись добычи (" + std::to_string(g_probe.size()) + " строк):\n";
+                for (const Str &l : g_probe) o += l + "\n";
+                return g_probe.empty() ? "запись пуста: включи запись и сломай блок\n" : o;
+            }
+            if (pv == "0") { for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 9) g_slots[i].mode = 0; return "запись выключена\n"; }
+            g_vein.mode = 0; { std::lock_guard<std::mutex> lk(g_prMx); g_probe.clear(); g_pt0 = 0; }
+            for (int i = 0; i < 16; i++) if (g_slots[i].used && (g_slots[i].mode == 7 || g_slots[i].mode == 8)) g_slots[i].mode = 0;
+            Str rep2; int okn = 0;
+            for (int sn = 2; sn <= 5; sn++) {
+                Str why; uintptr_t o = findGameModeSlot(im, sn, why);
+                if (!o) { rep2 += "слот " + std::to_string(sn) + ": " + why; continue; }
+                int id = -1;
+                for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (o & ~(uintptr_t)1)) { id = i; break; }
+                if (id < 0) { Str m; id = hookInstall(im, o, 9, sn, 0, m, 0); if (id < 0) { rep2 += "слот " + std::to_string(sn) + ": " + m + "\n"; continue; } }
+                g_slots[id].mode = 9; g_slots[id].arg = sn; okn++;
+            }
+            return "запись добычи включена на слотах: " + std::to_string(okn) + " из 4. Сломай одно бревно (на сервере), потом нажми «Показать запись»\n" + rep2;
+        }
         Str on = P(q, "on", "2");
         if (on == "2") return status();
         if (on == "0") {
@@ -4363,6 +4593,11 @@ static void handle(int c) {
     if (path.compare(0, 5, "/api/") != 0) { reply(c, 404, "text/plain", "нет такой страницы\n"); return; }
     Params q = parseQuery(qs);
     if (P(q, "t") != MGG_TOKEN) { reply(c, 403, "text/plain", "неверный токен: открой /?t=<токен>\n"); return; }
+    if (path == "/api/state") {                                       // всё, что опрашивают обе панели, одним запросом (разделитель 0x1E)
+        Str o; const char *sec[][2] = {{"zone", "on=2"}, {"place", "on=2"}, {"vein", "on=2"}, {"prelist", ""}, {"csst", "s=fov"}, {"csst", "s=chunk"}, {"fnlist", ""}, {"fps", "on=2"}};
+        for (auto &e : sec) { if (!o.empty()) o += '\x1e'; o += route(e[0], parseQuery(e[1])); }
+        reply(c, 200, "text/plain", o); return;
+    }
     reply(c, 200, "text/plain", route(path.substr(5), q));
 }
 
@@ -4373,15 +4608,17 @@ static void serve() {
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in sa; memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET; sa.sin_port = htons(MGG_PORT); sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(s, (sockaddr *)&sa, sizeof sa) != 0 || listen(s, 4) != 0) { LOGI("bind/listen не удался (порт %d занят?)", MGG_PORT); close(s); return; }
+    if (bind(s, (sockaddr *)&sa, sizeof sa) != 0 || listen(s, 16) != 0) { LOGI("bind/listen не удался (порт %d занят?)", MGG_PORT); close(s); return; }
     LOGI("панель: http://127.0.0.1:%d/?t=%s", MGG_PORT, MGG_TOKEN);
     for (;;) {
         int c = accept(s, nullptr, nullptr);
         if (c < 0) continue;
-        timeval tv{2, 0};
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        handle(c);
-        close(c);
+        std::thread([c]() {                                              // route() и так сериализуется g_mu; страница и «state» не стоят в одной очереди с долгим сканом
+            timeval tv{2, 0};
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            handle(c);
+            close(c);
+        }).detach();
     }
 }
 
