@@ -105,7 +105,7 @@ jobs:
           $CXX -std=c++17 -O2 -shared -fPIC -static-libstdc++ \
             -DMGG_HAS_DOBBY \
             -DMGG_TOKEN="\"$TOKEN\"" \
-            -o libmggpanel.so mgg_panel.cpp -Wl,--start-group $DOBBY_LIBS -Wl,--end-group -llog
+            -o libmggpanel.so mgg_panel.cpp -Wl,--start-group $DOBBY_LIBS -Wl,--end-group -llog -ldl
           file libmggpanel.so || true
 
           # 2) Java: overlay.jar (Overlay) и loader.dex (Loader)
