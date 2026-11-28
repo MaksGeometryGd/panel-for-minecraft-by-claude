@@ -3450,6 +3450,7 @@ aside .lg{color:#fff}
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>FPS-монитор</h3>
 <div class="fn c" onclick="fpGo()"><div class=nm>FPS<div class=sub id=fps>выключен</div></div><div class=sw id=fpsw></div></div>
 <button onclick="call('fpsdiag',{})">Диагностика: старт / результат</button>
+<div class=grid2><button onclick="call('prof',{})">Профиль MAIN</button><button class=s onclick="call('prof',{n:'Rendering Pool'})">Профиль рендера</button></div>
 <div class=grid2><button class=s onclick="call('fpsdiag',{si:0})">vsync выкл</button><button class=s onclick="call('fpsdiag',{si:1})">vsync вкл</button></div></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Vein miner (дерево)</h3>
 <div class="fn c" onclick="vmGo()"><div class=nm>Vein miner<div class=sub id=vms style="white-space:pre-wrap">выключено</div></div><div class=sw id=vmsw></div></div>
@@ -4291,12 +4292,110 @@ static Str fpsDiag(const Params &q) {
     prev = now;
     return o;
 }
+// ---------------------------------------------------------------- профайлер потока: сигнал ~200 раз/с, запоминаем PC и LR
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
+static const int kProfMax = 4000;
+static uintptr_t g_pPc[kProfMax], g_pLr[kProfMax];
+static std::atomic<int> g_pN{0}, g_pState{0};                  // 0 свободен, 1 идёт сбор, 2 готово
+
+static void profSignal(int, siginfo_t *, void *uc) {            // только запись в массив: безопасно внутри сигнала
+    int i = g_pN.load();
+    if (i >= kProfMax) return;
+#if defined(__arm__)
+    ucontext_t *u = (ucontext_t *)uc;
+    g_pPc[i] = u->uc_mcontext.arm_pc; g_pLr[i] = u->uc_mcontext.arm_lr;
 #else
+    (void)uc; g_pPc[i] = 0; g_pLr[i] = 0;
+#endif
+    g_pN = i + 1;
+}
+
+static void profCollect(int tid) {
+    const int sig = SIGRTMIN + 6;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = profSignal; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(sig, &sa, nullptr);
+    clockid_t cpu = (clockid_t)((~(unsigned)tid << 3) | 6);     // часы CPU чужого потока
+    double last = clockMs(cpu), end = clockMs(CLOCK_MONOTONIC) + 15000;
+    while (clockMs(CLOCK_MONOTONIC) < end && g_pN < kProfMax) {
+        usleep(5000);
+        double now = clockMs(cpu);
+        if (now - last < 1.0) continue;                          // поток спит: не будим его
+        last = now;
+        if (syscall(SYS_tgkill, getpid(), tid, sig) != 0) break;
+    }
+    usleep(20000);
+    g_pState = 2;
+}
+
+static Str profTop(const std::map<Str, int> &m, int total, size_t max) {
+    std::vector<std::pair<int, Str>> v;
+    for (auto &kv : m) v.push_back({kv.second, kv.first});
+    std::sort(v.rbegin(), v.rend());
+    Str o; char b[16];
+    for (size_t i = 0; i < v.size() && i < max; i++) {
+        snprintf(b, sizeof b, "%5.1f%%  ", 100.0 * v[i].first / total);
+        o += b + v[i].second + "\n";
+    }
+    return o;
+}
+
+static Str profRoute(const Params &q) {
+    static std::mutex mu;
+    static Str name;
+    std::lock_guard<std::mutex> one(mu);
+    if (g_pState == 1) return "собираю: " + std::to_string(g_pN.load()) + " сэмплов, подожди (всего 15 с)\n";
+    if (g_pState == 0) {
+        Str want = P(q, "n", "MINECRAFT MAIN");
+        for (auto &kv : threadTimes()) {
+            if (kv.second.first.find(want) == Str::npos) continue;
+            name = kv.second.first; g_pN = 0; g_pState = 1;
+            std::thread(profCollect, kv.first).detach();
+            return "профиль потока " + name + " пошёл. Играй 15 секунд, потом нажми ещё раз.\n";
+        }
+        return "поток не найден: " + want + "\n";
+    }
+    g_pState = 0;
+    int n = g_pN;
+    if (!n) return "сэмплов нет\n";
+    Img im;
+    if (!loadImgFast(im)) return "библиотека игры не найдена\n";
+    std::map<Str, int> libs, fns, callers, other;
+    std::map<uintptr_t, Str> cache;
+    auto inGame = [&](uintptr_t a) { for (const Seg &g : im.segs) if (g.x && a >= g.s && a < g.e) return true; return false; };
+    auto fnName = [&](uintptr_t a) {
+        a &= ~(uintptr_t)1;
+        auto it = cache.find(a);
+        if (it != cache.end()) return it->second;
+        uintptr_t s = fnStart(im, a);
+        Str r = s ? "fn " + hx(s - im.base) : "около " + hx(a - im.base);
+        return cache[a] = r;
+    };
+    for (int i = 0; i < n; i++) {
+        uintptr_t pc = g_pPc[i], lr = g_pLr[i];
+        if (inGame(pc)) { libs[g_lib]++; fns[fnName(pc)]++; continue; }
+        Dl_info di; memset(&di, 0, sizeof di);
+        Str lib = "?", sym;
+        if (dladdr((void *)pc, &di) && di.dli_fname) { lib = mapBase(di.dli_fname); if (di.dli_sname) sym = di.dli_sname; }
+        libs[lib]++;
+        other[lib + " " + sym]++;
+        if (inGame(lr)) callers[fnName(lr) + "  -> " + lib + " " + sym]++;
+    }
+    return "поток " + name + ", сэмплов: " + std::to_string(n) + "\n\nбиблиотеки:\n" + profTop(libs, n, 8) +
+           "\nфункции игры (смещения):\n" + profTop(fns, n, 25) +
+           "\nигра вызывает системное (по LR, приблизительно):\n" + profTop(callers, n, 10) +
+           "\nвне игры:\n" + profTop(other, n, 10);
+}
+#else
+static Str profRoute(const Params &) { return "сборка без Dobby\n"; }
 static Str fpsDiag(const Params &) { return "сборка без Dobby: замер недоступен\n"; }
 #endif
 
 static Str route(const Str &path, const Params &q) {
     if (path == "fpsdiag") return fpsDiag(q);
+    if (path == "prof") return profRoute(q);
     if (path == "fps") return fpsRoute(q);                             // без g_mu и без образа библиотеки: опрос раз в секунду не ждёт долгие команды
     std::lock_guard<std::mutex> lk(g_mu);
     if (path == "ls" || path == "cat" || path == "grep" || path == "setkey" || path == "freplace" || path == "frestore") return fileRoute(path, q);
