@@ -3451,6 +3451,8 @@ aside .lg{color:#fff}
 <div class="fn c" onclick="fpGo()"><div class=nm>FPS<div class=sub id=fps>выключен</div></div><div class=sw id=fpsw></div></div>
 <button onclick="call('fpsdiag',{})">Диагностика: старт / результат</button>
 <div class=grid2><button onclick="call('prof',{})">Профиль MAIN</button><button class=s onclick="call('prof',{n:'Rendering Pool'})">Профиль рендера</button></div>
+<button onclick="call('cores',{})">Ядра: показать</button>
+<div class=grid2><button class=s onclick="call('cores',{pin:1})">На быстрые</button><button class=s onclick="call('cores',{pin:0})">Вернуть</button></div>
 <div class=grid2><button class=s onclick="call('fpsdiag',{si:0})">vsync выкл</button><button class=s onclick="call('fpsdiag',{si:1})">vsync вкл</button></div></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Vein miner (дерево)</h3>
 <div class="fn c" onclick="vmGo()"><div class=nm>Vein miner<div class=sub id=vms style="white-space:pre-wrap">выключено</div></div><div class=sw id=vmsw></div></div>
@@ -4138,6 +4140,7 @@ ui();refresh();setInterval(async()=>{if(!document.hidden&&S.fps.startsWith('1'))
 #ifdef MGG_HAS_DOBBY
 #include <dlfcn.h>
 #include <ctime>
+#include <cerrno>
 static uintptr_t (*g_swapOrig)(void *, void *) = nullptr;
 static std::atomic<int> g_fpsOn{0};
 static std::atomic<long long> g_fpsLast{0}, g_fpsWin{0};
@@ -4388,7 +4391,62 @@ static Str profRoute(const Params &q) {
            "\nигра вызывает системное (по LR, приблизительно):\n" + profTop(callers, n, 10) +
            "\nвне игры:\n" + profTop(other, n, 10);
 }
+// ---------------------------------------------------------------- ядра: где работают MAIN и рендер, закрепление на быстрых
+#include <sched.h>
+static long cpuNum(int cpu, const char *file) {
+    char path[128]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/%s", cpu, file);
+    FILE *f = fopen(path, "r"); long v = 0;
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    return v;
+}
+static int threadCpu(int tid) {                                  // поле 39 в stat: ядро, где поток был последний раз
+    char path[64], buf[512] = {0}; snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f);
+    char *p = n ? strrchr(buf, ')') : nullptr;
+    if (!p) return -1;
+    p++;
+    for (int i = 0; i < 36 && p; i++) p = strchr(p + 1, ' ');
+    return p ? atoi(p) : -1;
+}
+static Str coresRoute(const Params &q) {
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu > 32) ncpu = 32;
+    std::vector<long> mx(ncpu); long low = LONG_MAX, high = 0;
+    for (int i = 0; i < ncpu; i++) { mx[i] = cpuNum(i, "cpuinfo_max_freq"); if (mx[i]) { low = std::min(low, mx[i]); high = std::max(high, mx[i]); } }
+    std::vector<std::pair<int, Str>> th;
+    for (auto &kv : threadTimes())
+        if (kv.second.first.find("MINECRAFT MAIN") != Str::npos || kv.second.first.find("Rendering Pool") != Str::npos) th.push_back({kv.first, kv.second.first});
+    if (th.empty()) return "потоки игры не найдены\n";
+    Str o; char b[160];
+    Str pin = P(q, "pin");
+    if (pin == "0" || pin == "1") {
+        if (pin == "1" && low >= high) return "не вижу разных ядер (частоты не читаются или все одинаковые)\n";
+        cpu_set_t set; CPU_ZERO(&set);
+        for (int i = 0; i < ncpu; i++) if (pin == "0" || mx[i] > low) CPU_SET(i, &set);
+        for (auto &t : th) {
+            int rc = sched_setaffinity(t.first, sizeof set, &set);
+            o += t.second + (rc == 0 ? (pin == "1" ? ": закреплён на быстрых\n" : ": ограничение снято\n") : ": отказ, " + Str(strerror(errno)) + "\n");
+        }
+        return o;
+    }
+    std::vector<std::vector<int>> hit(th.size(), std::vector<int>(ncpu, 0));
+    for (int s = 0; s < 100; s++) {
+        for (size_t k = 0; k < th.size(); k++) { int c = threadCpu(th[k].first); if (c >= 0 && c < ncpu) hit[k][c]++; }
+        usleep(10000);
+    }
+    o += "ядро: макс МГц / сейчас МГц\n";
+    for (int i = 0; i < ncpu; i++) { snprintf(b, sizeof b, "  cpu%d: %ld / %ld\n", i, mx[i] / 1000, cpuNum(i, "scaling_cur_freq") / 1000); o += b; }
+    for (size_t k = 0; k < th.size(); k++) {
+        o += th[k].second + " (за 1 с):";
+        for (int i = 0; i < ncpu; i++) if (hit[k][i]) { snprintf(b, sizeof b, " cpu%d=%d%%", i, hit[k][i]); o += b; }
+        o += "\n";
+    }
+    return o;
+}
 #else
+static Str coresRoute(const Params &) { return "сборка без Dobby\n"; }
 static Str profRoute(const Params &) { return "сборка без Dobby\n"; }
 static Str fpsDiag(const Params &) { return "сборка без Dobby: замер недоступен\n"; }
 #endif
@@ -4396,6 +4454,7 @@ static Str fpsDiag(const Params &) { return "сборка без Dobby: заме
 static Str route(const Str &path, const Params &q) {
     if (path == "fpsdiag") return fpsDiag(q);
     if (path == "prof") return profRoute(q);
+    if (path == "cores") return coresRoute(q);
     if (path == "fps") return fpsRoute(q);                             // без g_mu и без образа библиотеки: опрос раз в секунду не ждёт долгие команды
     std::lock_guard<std::mutex> lk(g_mu);
     if (path == "ls" || path == "cat" || path == "grep" || path == "setkey" || path == "freplace" || path == "frestore") return fileRoute(path, q);
