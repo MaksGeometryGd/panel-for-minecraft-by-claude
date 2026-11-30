@@ -4348,6 +4348,8 @@ static Str profTop(const std::map<Str, int> &m, int total, size_t max) {
 static Str profRoute(const Params &q) {
     static std::mutex mu;
     static Str name;
+    static std::map<int, std::pair<Str, long>> t0;
+    static double w0 = 0;
     std::lock_guard<std::mutex> one(mu);
     if (g_pState == 1) return "собираю: " + std::to_string(g_pN.load()) + " сэмплов, подожди (всего 15 с)\n";
     if (g_pState == 0) {
@@ -4355,12 +4357,27 @@ static Str profRoute(const Params &q) {
         for (auto &kv : threadTimes()) {
             if (kv.second.first.find(want) == Str::npos) continue;
             name = kv.second.first; g_pN = 0; g_pState = 1;
+            t0 = threadTimes(); w0 = clockMs(CLOCK_MONOTONIC);
             std::thread(profCollect, kv.first).detach();
             return "профиль потока " + name + " пошёл. Играй 15 секунд, потом нажми ещё раз.\n";
         }
         return "поток не найден: " + want + "\n";
     }
     g_pState = 0;
+    // загрузка всех потоков с момента старта (потоки, созданные позже, считаются с нуля; завершившиеся не видны)
+    double sec = (clockMs(CLOCK_MONOTONIC) - w0) / 1000.0, hz = (double)sysconf(_SC_CLK_TCK);
+    std::vector<std::pair<long, Str>> th;
+    for (auto &kv : threadTimes()) {
+        auto it = t0.find(kv.first);
+        th.push_back({kv.second.second - (it != t0.end() ? it->second.second : 0), kv.second.first + " (" + std::to_string(kv.first) + ")"});
+    }
+    std::sort(th.rbegin(), th.rend());
+    char tb[64]; snprintf(tb, sizeof tb, "потоки за %.0f с (%% одного ядра):\n", sec);
+    Str threads = tb;
+    for (size_t i = 0; i < th.size() && i < 10; i++) {
+        snprintf(tb, sizeof tb, "  %3.0f%%  ", 100.0 * th[i].first / hz / (sec > 0 ? sec : 1));
+        threads += tb + th[i].second + "\n";
+    }
     int n = g_pN;
     if (!n) return "сэмплов нет\n";
     Img im;
@@ -4386,7 +4403,7 @@ static Str profRoute(const Params &q) {
         other[lib + " " + sym]++;
         if (inGame(lr)) callers[fnName(lr) + "  -> " + lib + " " + sym]++;
     }
-    return "поток " + name + ", сэмплов: " + std::to_string(n) + "\n\nбиблиотеки:\n" + profTop(libs, n, 8) +
+    return threads + "\nпоток " + name + ", сэмплов: " + std::to_string(n) + "\n\nбиблиотеки:\n" + profTop(libs, n, 8) +
            "\nфункции игры (смещения):\n" + profTop(fns, n, 25) +
            "\nигра вызывает системное (по LR, приблизительно):\n" + profTop(callers, n, 10) +
            "\nвне игры:\n" + profTop(other, n, 10);
