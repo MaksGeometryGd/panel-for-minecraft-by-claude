@@ -3451,6 +3451,8 @@ aside .lg{color:#fff}
 <div class="fn c" onclick="fpGo()"><div class=nm>FPS<div class=sub id=fps>выключен</div></div><div class=sw id=fpsw></div></div>
 <button onclick="call('fpsdiag',{})">Диагностика: старт / результат</button>
 <div class=grid2><button onclick="call('prof',{})">Профиль MAIN</button><button class=s onclick="call('prof',{n:'Rendering Pool'})">Профиль рендера</button></div>
+<button onclick="if(this.dataset.a){call('preset',{exit:1})}else{this.dataset.a=1;const e=this,h=e.textContent;e.textContent='Ещё раз: игра закроется';setTimeout(()=>{delete e.dataset.a;e.textContent=h},3000)}">FPS-пресет (закроет игру)</button>
+<button class=s onclick="if(this.dataset.a){call('preset',{undo:1,exit:1})}else{this.dataset.a=1;const e=this,h=e.textContent;e.textContent='Ещё раз: игра закроется';setTimeout(()=>{delete e.dataset.a;e.textContent=h},3000)}">Вернуть настройки</button>
 <button onclick="call('cores',{})">Ядра: показать</button>
 <div class=grid2><button class=s onclick="call('cores',{pin:1})">На быстрые</button><button class=s onclick="call('cores',{pin:0})">Вернуть</button></div>
 <div class=grid2><button class=s onclick="call('fpsdiag',{si:0})">vsync выкл</button><button class=s onclick="call('fpsdiag',{si:1})">vsync вкл</button></div></div>
@@ -4468,6 +4470,44 @@ static Str profRoute(const Params &) { return "сборка без Dobby\n"; }
 static Str fpsDiag(const Params &) { return "сборка без Dobby: замер недоступен\n"; }
 #endif
 
+// ---------------------------------------------------------------- FPS-пресет: правит только те ключи options.txt, что уже есть в файле
+static Str presetRoute(const Params &q) {
+    Str found; size_t n = 0;
+    for (const Str &r : fileRoots()) findFile(r, "options.txt", 7, found, n);
+    size_t b = found.find('/');
+    if (b == Str::npos) return "options.txt не найден\n";
+    Str path = found.substr(b, found.find('\n', b) - b);
+    while (!path.empty() && (path.back() == ' ' || path.back() == '\r')) path.pop_back();
+    Str saved = path + ".mgg.fps", cur;
+    bool undo = P(q, "undo") == "1";
+    if (undo) {
+        if (!readFile(saved, cur) || cur.empty()) return "копии до пресета нет\n";
+        if (!writeFile(path, cur)) return "не удалось записать файл\n";
+    } else {
+        if (!readFile(path, cur) || cur.empty()) return "не могу прочитать " + path + "\n";
+        Str old;
+        if (!readFile(saved, old) && !writeFile(saved, cur)) return "не могу сохранить копию, ничего не менял\n";
+        static const char *set[][2] = {{"gfx_viewdistance", "80"}, {"gfx_fancygraphics", "0"}, {"gfx_fancyskies", "0"},
+                                       {"gfx_smoothlighting", "0"}, {"gfx_transparentleaves", "0"}, {"gfx_msaa", "1"}};
+        Str report;
+        for (auto &kv : set) {
+            Str key = Str(kv[0]) + ":";
+            size_t at = cur.compare(0, key.size(), key) == 0 ? 0 : cur.find("\n" + key);
+            if (at == Str::npos) { report += Str("  нет в файле: ") + kv[0] + "\n"; continue; }
+            if (cur[at] == '\n') at++;
+            size_t from = at + key.size(), to = cur.find_first_of("\r\n", from);
+            if (to == Str::npos) to = cur.size();
+            report += Str("  ") + kv[0] + ": " + cur.substr(from, to - from) + " -> " + kv[1] + "\n";
+            cur.replace(from, to - from, kv[1]);
+        }
+        if (!writeFile(path, cur)) return "не удалось записать файл\n";
+        found = report;
+    }
+    if (P(q, "exit") == "1") std::thread([]() { usleep(1500000); _exit(0); }).detach();   // закрываемся, чтобы игра не перезаписала файл
+    return (undo ? Str("настройки до пресета возвращены\n") : "записано в " + path + "\n" + found) +
+           (P(q, "exit") == "1" ? "игра закроется через секунду, запусти снова\n" : "");
+}
+
 static Str route(const Str &path, const Params &q) {
     if (path == "fpsdiag") return fpsDiag(q);
     if (path == "prof") return profRoute(q);
@@ -4480,6 +4520,7 @@ static Str route(const Str &path, const Params &q) {
     if (path == "libs" || path == "libsel") return libRoute(path, q);
     if (path.compare(0, 2, "cs") == 0) return csRoute(path, q);
     if (path.compare(0, 3, "dex") == 0) return dexRoute(path, q);
+    if (path == "preset") return presetRoute(q);
     if (path == "wplayer") return worldPlayer();
     if (path == "wmob") return worldMob();
     if (path == "wblock") return worldBlock();
