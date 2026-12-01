@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Outline;
+import android.graphics.Paint;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Handler;
@@ -254,10 +256,52 @@ public final class Overlay {
         TextView t = new TextView(a);
         t.setText(s);
         t.setTextColor(Color.WHITE);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         t.setGravity(Gravity.CENTER);
         t.setOnClickListener(l);
         return t;
+    }
+
+    /** Надпись "MGG panel [beta]" из квадратиков. */
+    private static final class PixelText extends View {
+        private static final String TEXT = "MGG panel [beta]";
+        private static final String KEYS = "MGpanel[bt]";
+        // 7 строк на букву, 5 бит в строке (старший бит слева)
+        private static final int[][] ROWS = {
+            {17, 27, 21, 21, 17, 17, 17},   // M
+            {14, 17, 16, 23, 17, 17, 14},   // G
+            {0, 0, 30, 17, 30, 16, 16},     // p
+            {0, 0, 14, 1, 15, 17, 15},      // a
+            {0, 0, 22, 25, 17, 17, 17},     // n
+            {0, 0, 14, 17, 31, 16, 15},     // e
+            {12, 4, 4, 4, 4, 4, 6},         // l
+            {14, 8, 8, 8, 8, 8, 14},        // [
+            {16, 16, 30, 17, 17, 17, 30},   // b
+            {8, 8, 28, 8, 8, 9, 6},         // t
+            {14, 2, 2, 2, 2, 2, 14},        // ]
+        };
+        private final Paint paint = new Paint();
+
+        PixelText(Context c) { super(c); }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            float d = getResources().getDisplayMetrics().density;
+            float px = Math.max(1f, Math.min((int) (1.5f * d), (int) (getWidth() / (TEXT.length() * 6f + 6))));
+            float x0 = 8 * d, y0 = (getHeight() - 7 * px) / 2f;
+            for (int pass = 0; pass < 2; pass++) {                    // тень, потом сами буквы
+                paint.setColor(pass == 0 ? 0xFF000000 : 0xFFDDDDDD);
+                float shift = pass == 0 ? px : 0, x = x0;
+                for (int n = 0; n < TEXT.length(); n++, x += 6 * px) {
+                    int g = KEYS.indexOf(TEXT.charAt(n));
+                    if (g < 0) continue;
+                    for (int r = 0; r < 7; r++)
+                        for (int b = 0; b < 5; b++)
+                            if ((ROWS[g][r] & (16 >> b)) != 0)
+                                cv.drawRect(x + b * px + shift, y0 + r * px + shift, x + (b + 1) * px + shift, y0 + (r + 1) * px + shift, paint);
+                }
+            }
+        }
     }
 
     private static void buildPanel(final Activity a) {
@@ -285,12 +329,7 @@ public final class Overlay {
         LinearLayout head = new LinearLayout(a);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setBackgroundColor(0xFF262626);           // тот же тон, что и фон страницы (--card): шапка не выделяется отдельной плашкой
-        TextView title = new TextView(a);
-        title.setText("≡");                            // только значок "потяни", название уже есть в самой панели
-        title.setTextColor(0xFF8D92A6);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        title.setPadding(dp(a, 12), 0, 0, 0);
+        PixelText title = new PixelText(a);           // за неё же тянем окно
         title.setOnTouchListener(new Mover(a, p, null));
         head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 

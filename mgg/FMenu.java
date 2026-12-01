@@ -118,14 +118,14 @@ public final class FMenu {
         fb.setText("F");
         fb.setTextColor(Color.WHITE);
         fb.setTypeface(Typeface.DEFAULT_BOLD);
-        fb.setTextSize(20);
+        fb.setTextSize(14);
         fb.setGravity(Gravity.CENTER);
         GradientDrawable fg = new GradientDrawable();
-        fg.setShape(GradientDrawable.OVAL);
-        fg.setColor(0xFFC4262E);
+        fg.setShape(GradientDrawable.RECTANGLE);
+        fg.setColor(0xFF333333);
         fg.setStroke((int) (2 * d), 0x66FFFFFF);
         fb.setBackground(fg);
-        root.addView(fb, new FrameLayout.LayoutParams((int) (46 * d), (int) (46 * d)));
+        root.addView(fb, new FrameLayout.LayoutParams((int) (32 * d), (int) (32 * d)));
         fb.setX(12 * d);
         fb.setY(dm.heightPixels * 0.32f);
         fb.setVisibility(View.GONE);
