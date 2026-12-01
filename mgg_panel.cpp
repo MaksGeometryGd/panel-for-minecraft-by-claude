@@ -894,6 +894,7 @@ struct Slot {
 };
 static Slot g_slots[16];
 static bool guarded(void *dst, const void *src, size_t n);          // определена ниже (безопасное чтение памяти)
+static std::atomic<int> g_wallOk{0}, g_wallTry{0};                    // сколько вызовов Wall place вернули true
 static thread_local bool g_inArea = false;                         // защита от повторного входа в режиме 4
 
 // ---------------------------------------------------------------- Vein miner (деревья)
@@ -1074,15 +1075,25 @@ static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
     if (s.mode == 3 && s.arg >= 0 && s.arg < 8) a[s.arg] = s.val;
     uintptr_t vblk = 0;
     if (s.mode == 7 && !g_inArea && a[1] > 0x10000) vblk = veinPre(a[0], a[1]);   // тип блока читаем до слома
-    int behind[3];                                             // за стеной: вместо клика по грани ставим с обратной стороны блока
+    int behind[3], wallStep[3], wallN = 0;                     // за стеной: ставим с обратной стороны, на отступе, цепочкой
     if (s.mode == 10 && !g_inArea && a[1] > 0x10000 && (a[2] & 0xFF) <= 5 && guarded(behind, (const void *)a[1], 12)) {
         static const int Out[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
-        int f = (int)(a[2] & 0xFF), d = (int)s.val; d = d < 1 ? 1 : d > 4 ? 4 : d;
-        for (int i = 0; i < 3; i++) behind[i] -= (d - 1) * Out[f][i];   // d = толщина стены
+        int f = (int)(a[2] & 0xFF), d = (int)(s.val & 0xFF); d = d < 1 ? 1 : d > 8 ? 8 : d;
+        wallN = (int)((s.val >> 8) & 0xFF); wallN = wallN < 1 ? 1 : wallN > 8 ? 8 : wallN;
+        for (int i = 0; i < 3; i++) { wallStep[i] = -Out[f][i]; behind[i] += (d - 1) * wallStep[i]; }
         a[1] = (uintptr_t)behind;
         a[2] = (a[2] & ~(uintptr_t)0xFF) | (uintptr_t)(f ^ 1);          // противоположная грань
     }
     uintptr_t r = ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    if (wallN) {
+        g_wallTry = wallN; g_wallOk = (r & 0xFF) ? 1 : 0;
+        g_inArea = true;
+        for (int k = 1; k < wallN; k++) {
+            int q[3] = {behind[0] + k * wallStep[0], behind[1] + k * wallStep[1], behind[2] + k * wallStep[2]};
+            if (((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig)(a[0], (uintptr_t)q, a[2], a[3], a[4], a[5], a[6], a[7]) & 0xFF) g_wallOk++;
+        }
+        g_inArea = false;
+    }
     if (s.mode == 9) probeLog(s.arg, a, r);
     if (s.mode == 7 && vblk && (r & 0xFF)) veinPost(s.orig, a, vblk);
     if (s.mode == 11 && !g_inArea && (r & 0xFF) && a[1] > 0x10000 && (a[2] & 0xFF) <= 5) {   // линия: продолжаем постановку наружу от грани
@@ -3491,7 +3502,11 @@ input,select{padding:3px 5px;margin:1px 0}
 </div>
 <div class=card><h3>Wall place</h3>
 <div class="fn c" onclick="bpGo('wall')"><div class=nm>Wall place<div class=sub>ставит за стеной</div></div><div class=sw id=wpsw></div></div>
-<div class=zr><b>стена</b><select id=wpv><option>1</option><option>2</option><option>3</option><option>4</option></select></div></div>
+<div class=zr><b>отступ</b><select id=wpv><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select><b>блоков</b><select id=wpn><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></div>
+<button class=s onclick="call('wallres',{})">Результат</button></div>
+<div class=card><h3>Scaffold: проверка тика</h3>
+<div class=zr><b>слот</b><select id=tks><option>8</option><option>9</option><option selected>10</option><option>12</option><option>13</option><option>14</option></select></div>
+<button class=s onclick="call('tick',{s:v('tks')})">Проверить тик</button></div>
 <div class=card><h3>Линия</h3>
 <div class="fn c" onclick="bpGo('line')"><div class=nm>Линия (мост)<div class=sub>продолжает постановку</div></div><div class=sw id=lnsw></div></div>
 <div class=zr><b>длина</b><select id=lnv><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></div></div>
@@ -3943,7 +3958,7 @@ async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('p
 function plGo(){plSend(PL?0:1)}
 let BP='0';
 function bpUi(t){BP=t.trim().split(' ')[0];document.getElementById('wpsw').className='sw '+(BP=='w'?'on':'');document.getElementById('lnsw').className='sw '+(BP=='l'?'on':'')}
-async function bpGo(m){const was=BP==(m=='wall'?'w':'l');await call('bplace',was?{on:0}:{on:1,m:m,v:v(m=='wall'?'wpv':'lnv'),s:v('plsl')});bpUi(await api('bplace',{on:2}));plInit()}
+async function bpGo(m){const was=BP==(m=='wall'?'w':'l');await call('bplace',was?{on:0}:{on:1,m:m,v:v(m=='wall'?'wpv':'lnv'),n:v('wpn'),s:v('plsl')});bpUi(await api('bplace',{on:2}));plInit()}
 let FP=0;
 function fpUi(t){const a=t.trim().split(' ');FP=a[0]=='1'?1:0;document.getElementById('fps').textContent=FP?'FPS '+a[1]+' · худший кадр '+a[2]+' мс':'выключен';document.getElementById('fpsw').className='sw '+(FP?'on':'')}
 async function fpGo(){const t=await call('fps',{on:FP?0:1});if(/^[01] /.test(t))fpUi(t)}
@@ -4092,7 +4107,7 @@ const MODS=[
  {t:'btns',b:[['Сервер вкл',()=>call('vein',{sv:1})],['Сервер выкл',()=>call('vein',{sv:0})],['Статус',()=>call('vein',{on:2})]]},
  {t:'btns',b:[['Записать добычу',()=>call('vein',{probe:1})],['Показать запись',()=>call('vein',{probe:2})]]}]},
 {c:'Мир',id:'wp',n:'Wall place',st:()=>(S.bp||'').startsWith('w')?1:0,sub:()=>'',
- tg:on=>call('bplace',on?{on:1,m:'wall',v:gv('wp','v')}:{on:0}),live:1,set:[{id:'v',l:'стена',t:'sel',o:[1,2,3,4],d:1}]},
+ tg:on=>call('bplace',on?{on:1,m:'wall',v:gv('wp','v'),n:gv('wp','n')}:{on:0}),live:1,set:[{id:'v',l:'отступ',t:'sel',o:[1,2,3,4,5,6,7,8],d:1},{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,5,6,7,8],d:1}]},
 {c:'Мир',id:'ln',n:'Линия (мост)',st:()=>(S.bp||'').startsWith('l')?1:0,sub:()=>'',
  tg:on=>call('bplace',on?{on:1,m:'line',v:gv('ln','v')}:{on:0}),live:1,set:[{id:'v',l:'длина',t:'sel',o:[2,3,4,6,8],d:4}]},
 preMod('Мир','timefreeze','Заморозка времени','0'),
@@ -4801,6 +4816,7 @@ static Str route(const Str &path, const Params &q) {
         if (on == "0") { if (ex >= 0) g_slots[ex].mode = 0; return "выключено\n"; }
         int mode = P(q, "m") == "line" ? 11 : 10;
         size_t val = decNum(q, "v", mode == 10 ? 1 : 4), sl = decNum(q, "s", 7);
+        if (mode == 10) val = (val > 8 ? 8 : val) | (std::min<size_t>(decNum(q, "n", 1), 8) << 8);
         sl = sl < 4 ? 4 : sl > 12 ? 12 : sl;
         Str why; uintptr_t off = findGameModeSlot(im, (int)sl, why);
         if (!off) return why;
@@ -4812,6 +4828,23 @@ static Str route(const Str &path, const Params &q) {
         Str msg; int id = hookInstall(im, off, mode, 0, val, msg, 0);
         if (id < 0) return msg + "\n";
         return Str("включено: ") + name + "\n";
+    }
+    if (path == "wallres") return "последняя постановка: удачных " + std::to_string(g_wallOk.load()) + " из " + std::to_string(g_wallTry.load()) + "\n";
+    if (path == "tick") {                                          // ищем функцию тика: вешаем лог на слот vtable GameMode и считаем вызовы в секунду (норма тика 20)
+        size_t sl = decNum(q, "s", 10); sl = sl < 4 ? 4 : sl > 20 ? 20 : sl;
+        Str why; uintptr_t off = findGameModeSlot(im, (int)sl, why);
+        if (!off) return why;
+        for (int i = 0; i < 16; i++) {
+            Slot &h = g_slots[i];
+            if (!h.used || h.off != (off & ~(uintptr_t)1)) continue;
+            double sec = (hkNow() - h.t0) / 1000.0; uint32_t c = h.calls.load();
+            char b[160]; snprintf(b, sizeof b, "слот %zu (%s): %u вызовов за %.1f с = %.1f в секунду\n", sl, hx(h.off).c_str(), c, sec, sec > 0 ? c / sec : 0.0);
+            h.calls = 0; h.t0 = hkNow();
+            return b;
+        }
+        Str msg; int id = hookInstall(im, off, 0, 0, 0, msg, 0);
+        if (id < 0) return "слот " + std::to_string(sl) + ": " + msg + "\n";
+        return "слот " + std::to_string(sl) + ": слушаю. Походи 10 секунд в мире и нажми ещё раз.\n";
     }
     if (path == "vein") {                                          // Vein miner: on=1 включить (m=l Local / g Global, r радиус), on=0 выключить, on=2 статус; learn=0/1 запоминать тип дерева; clear=1 забыть; any=0/1 любой блок; a/ts/gr — свои адреса
         auto status = [&]() -> Str {
@@ -4884,7 +4917,7 @@ static Str route(const Str &path, const Params &q) {
         return "режим обновлён\n";
     }
 #else
-    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
+    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
         return "эта сборка без Dobby: хуки недоступны (поиск, xref, hex и патчи работают)\n";
 #endif
     return "неизвестный маршрут\n";
