@@ -63,7 +63,7 @@ public final class Overlay {
     private static int bx = -1, by = -1, pnx = -1, pny = -1;
     private static float scale = 1f;
     private static int zoom = 75;
-    private static final int PANEL_RADIUS_DP = 16;   // скругление всего окна панели (шапка + webview разом)
+    private static final int PANEL_RADIUS_DP = 0;    // скругление всего окна панели (шапка + webview разом)
     private static int alphaIdx = 0;
 
     private Overlay() {}
@@ -112,7 +112,7 @@ public final class Overlay {
         if (button == null) button = makeButton(a);
         if (!button.isAttachedToWindow()) {
             remove(button);
-            int sz = dp(a, 46);
+            int sz = dp(a, 34);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sz, sz);
             lp.gravity = Gravity.TOP | Gravity.LEFT;
             lp.leftMargin = bx >= 0 ? bx : dp(a, 16);
@@ -128,13 +128,13 @@ public final class Overlay {
 
     private static TextView makeButton(Activity a) {
         TextView t = new TextView(a);
-        t.setText("MGG");
+        t.setText("M");
         t.setTextColor(Color.WHITE);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         t.setGravity(Gravity.CENTER);
         GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        g.setColor(0xCC3B5BDB);
+        g.setShape(GradientDrawable.RECTANGLE);
+        g.setColor(0xCC3A3A3A);
         t.setBackground(g);
         t.setOnTouchListener(new Mover(a, t, new Runnable() {
             public void run() {
@@ -284,7 +284,7 @@ public final class Overlay {
         // шапка: за название тянем окно, кнопки меняют размер/прозрачность/закрывают
         LinearLayout head = new LinearLayout(a);
         head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setBackgroundColor(0xFF1A1D29);           // тот же тон, что и фон страницы (--card): шапка не выделяется отдельной плашкой
+        head.setBackgroundColor(0xFF262626);           // тот же тон, что и фон страницы (--card): шапка не выделяется отдельной плашкой
         TextView title = new TextView(a);
         title.setText("≡");                            // только значок "потяни", название уже есть в самой панели
         title.setTextColor(0xFF8D92A6);
@@ -294,20 +294,8 @@ public final class Overlay {
         title.setOnTouchListener(new Mover(a, p, null));
         head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
-        int bw = dp(a, 36);
+        int bw = dp(a, 30);
         int mp = ViewGroup.LayoutParams.MATCH_PARENT;
-        head.addView(tb(a, "A−", new View.OnClickListener() {
-            public void onClick(View v) {
-                zoom = Math.max(50, zoom - 10);
-                w.getSettings().setTextZoom(zoom);
-            }
-        }), new LinearLayout.LayoutParams(bw, mp));
-        head.addView(tb(a, "A+", new View.OnClickListener() {
-            public void onClick(View v) {
-                zoom = Math.min(160, zoom + 10);
-                w.getSettings().setTextZoom(zoom);
-            }
-        }), new LinearLayout.LayoutParams(bw, mp));
         head.addView(tb(a, "−", new View.OnClickListener() {
             public void onClick(View v) {
                 scale = Math.max(0.5f, scale - 0.15f);
@@ -320,19 +308,13 @@ public final class Overlay {
                 layoutPanel(a);
             }
         }), new LinearLayout.LayoutParams(bw, mp));
-        head.addView(tb(a, "◐", new View.OnClickListener() {
-            public void onClick(View v) {
-                alphaIdx = (alphaIdx + 1) % ALPHAS.length;
-                p.setAlpha(ALPHAS[alphaIdx]);
-            }
-        }), new LinearLayout.LayoutParams(bw, mp));
         head.addView(tb(a, "✕", new View.OnClickListener() {
             public void onClick(View v) {
                 p.setVisibility(View.GONE);
             }
         }), new LinearLayout.LayoutParams(bw, mp));
 
-        p.addView(head, new LinearLayout.LayoutParams(mp, dp(a, 38)));
+        p.addView(head, new LinearLayout.LayoutParams(mp, dp(a, 26)));
         p.addView(w, new LinearLayout.LayoutParams(mp, 0, 1f));
         final float rad = dp(a, PANEL_RADIUS_DP);
         p.setOutlineProvider(new ViewOutlineProvider() {
