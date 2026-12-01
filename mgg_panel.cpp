@@ -3388,6 +3388,21 @@ small{color:var(--dim);display:block;margin-top:4px}
 .fn.c{padding:7px 9px;border-radius:var(--r)}
 .card{border-radius:var(--r)}
 aside .lg{color:#fff}
+/* простая квадратная тема */
+:root{--bg:#202020;--card:#262626;--card2:#2d2d2d;--line:#444;--tx:#ddd;--dim:#999;--ac:#3a3a3a;--acTx:#eee;--hl:#6a9955;--r:0px}
+*,*::before,*::after{border-radius:0!important}
+body{font:11px/1.25 sans-serif;padding-left:46px}
+aside{width:46px;padding:2px 0}aside .lg,small:not([id]){display:none}
+.nav{margin:0;padding:3px 0;font-size:8px;gap:2px}.nav .bx{width:22px;height:20px;background:none}.nav .bx .ic{width:13px;height:13px}
+#top{padding:3px 4px}#out{font-size:10px;padding:3px 5px;min-height:28px}.tb{width:28px;gap:2px}
+.pg{padding:0 4px}.card{padding:4px;margin:3px 0}.card h3{margin:0 0 3px;font-size:10px;text-transform:none;letter-spacing:0;font-weight:400}.card h3>.ic{display:none}
+details.card>summary{padding:4px;font-weight:400}details.card>div{padding:0 4px 4px}
+button,.grid2 button,.grid3 button{padding:3px 4px;margin:1px 0;font-size:11px;font-weight:400;border:1px solid var(--line)}
+.grid3 button{flex-direction:row;gap:3px}.grid2,.grid3,.fg,.row{gap:2px}
+input,select{padding:3px 5px;margin:1px 0}
+.fn,.fn.c{padding:3px 5px;margin:1px 0;font-size:11px;border:1px solid var(--line)}.fn .nm{font-weight:400}
+.sw,.fn.c .sw{width:22px;height:12px}.sw::after,.fn.c .sw::after{width:8px;height:8px;top:2px;left:2px}.sw.on::after,.fn.c .sw.on::after{transform:translateX(10px)}
+.seg{padding:1px;margin:3px 0}.seg button{padding:3px;font-weight:400}
 </style></head><body>
 <svg style="position:absolute;width:0;height:0" aria-hidden="true"><defs>
 <symbol id="i-bolt" viewBox="0 0 24 24"><path class="fi" d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></symbol>
@@ -3449,8 +3464,9 @@ aside .lg{color:#fff}
 </div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>FPS-монитор</h3>
 <div class="fn c" onclick="fpGo()"><div class=nm>FPS<div class=sub id=fps>выключен</div></div><div class=sw id=fpsw></div></div>
-<div class=grid3><button onclick="call('cap',{v:30})">Лимит 30</button><button class=s onclick="call('cap',{v:45})">Лимит 45</button><button class=s onclick="call('cap',{v:0})">Без лимита</button></div>
-<button class=s onclick="const a=['Крипер говорит: да','Крипер говорит: нет','Копай глубже, там ответ','Сегодня твой день на алмазы','Не копай под себя','Эндермен видел. Эндермен молчит','Сначала поставь кровать','Свинья одобряет','Спроси позже, житель занят: хррм','Телефон просит чаю и перерыв'];this.textContent=a[Math.random()*a.length|0]">Спросить крипера</button></div>
+<div class=grid2><button onclick="call('cap',{v:30})">Лимит 30</button><button class=s onclick="call('cap',{v:0})">Без лимита</button></div>
+<button onclick="if(this.dataset.a){call('preset',{exit:1})}else{this.dataset.a=1;const e=this,h=e.textContent;e.textContent='Ещё раз: игра закроется';setTimeout(()=>{delete e.dataset.a;e.textContent=h},3000)}">FPS-пресет (закроет игру)</button>
+<button class=s onclick="if(this.dataset.a){call('preset',{undo:1,exit:1})}else{this.dataset.a=1;const e=this,h=e.textContent;e.textContent='Ещё раз: игра закроется';setTimeout(()=>{delete e.dataset.a;e.textContent=h},3000)}">Вернуть настройки</button></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Vein miner (дерево)</h3>
 <div class="fn c" onclick="vmGo()"><div class=nm>Vein miner<div class=sub id=vms style="white-space:pre-wrap">выключено</div></div><div class=sw id=vmsw></div></div>
 <div class=zr><b>Режим</b><select id=vmm onchange="if(VM)vmSend(1)"><option value=l>Local world</option><option value=g>Global (всё дерево)</option></select><b>R</b><select id=vmr onchange="if(VM)vmSend(1)"><option>2</option><option>4</option><option selected>6</option><option>8</option><option>12</option><option>16</option></select></div>
@@ -3734,9 +3750,9 @@ function lum(h){const n=parseInt(h.slice(1),16);return (0.299*(n>>16)+0.587*((n>
 function applyTheme(save=true){const ac=v('c_ac'),hl=v('c_hl'),bg=v('c_bg'),cd=v('c_card'),r=v('c_r');const R=document.documentElement.style;
 const light=lum(bg)>.6;R.setProperty('--ac',ac);R.setProperty('--hl',hl);R.setProperty('--bg',bg);R.setProperty('--card',cd);R.setProperty('--card2',mix(cd,light?-0.06:0.08));R.setProperty('--line',mix(cd,light?-0.14:0.14));
 R.setProperty('--tx',light?'#161a24':'#e9eaf0');R.setProperty('--dim',light?'#5d6578':'#8d92a6');R.setProperty('--acTx',lum(ac)>.65?'#111':'#fff');R.setProperty('--r',r+'px');
-if(save)try{localStorage.setItem('mggTheme2',JSON.stringify([ac,bg,cd,hl,r]))}catch(e){}}
+if(save)try{localStorage.setItem('mggTheme3',JSON.stringify([ac,bg,cd,hl,r]))}catch(e){}}
 function preset(ac,bg,cd,hl){document.getElementById('c_ac').value=ac;document.getElementById('c_bg').value=bg;document.getElementById('c_card').value=cd;document.getElementById('c_hl').value=hl;applyTheme()}
-(function(){let t=null;try{t=JSON.parse(localStorage.getItem('mggTheme2'))}catch(e){}t=t||['#34343a','#0f0f11','#18181b','#7be08a',7];
+(function(){let t=null;try{t=JSON.parse(localStorage.getItem('mggTheme3'))}catch(e){}t=t||['#3a3a3a','#202020','#262626','#6a9955',0];
 document.getElementById('c_ac').value=t[0];document.getElementById('c_bg').value=t[1];document.getElementById('c_card').value=t[2];document.getElementById('c_hl').value=t[3];document.getElementById('c_r').value=t[4];applyTheme(false)})();
 const SL=[{s:'fov',t:'Fov changer',min:30,max:150,def:70,opt:'gfx_field_of_view',h:'Mem: найди текущий FOV как float (например 70), смени в настройках, сузь → «Привязать».'}];
 function slotInit(){const d=document.getElementById('sl');d.textContent='';for(const x of SL){const c=document.createElement('div');c.className='card';
@@ -4136,10 +4152,21 @@ ui();refresh();setInterval(async()=>{if(!document.hidden&&S.fps.startsWith('1'))
 // ---------------------------------------------------------------- FPS-монитор: хук eglSwapBuffers (имя экспортирует libEGL, символы игры не нужны)
 #ifdef MGG_HAS_DOBBY
 #include <dlfcn.h>
+#include <ctime>
+#include <cerrno>
 static uintptr_t (*g_swapOrig)(void *, void *) = nullptr;
 static std::atomic<int> g_fpsOn{0};
 static std::atomic<long long> g_fpsLast{0}, g_fpsWin{0};
 static std::atomic<uint32_t> g_fpsFrames{0}, g_fpsWorst{0}, g_fpsShown{0}, g_fpsShownWorst{0};
+typedef unsigned int (*IntervalFn)(void *, int);
+// диагностика узкого места: копится в том же хуке, что и FPS-монитор
+static IntervalFn g_interval = nullptr;
+static std::mutex g_diagMu;
+static std::vector<float> g_frameMs;
+static double g_cpuSum = 0, g_swapSum = 0, g_lastWall = 0, g_lastCpu = 0, g_winStart = 0;
+static int g_diagTid = 0;
+static std::atomic<int> g_diagOn{0}, g_wantInterval{-1};
+static double clockMs(clockid_t c) { timespec t; clock_gettime(c, &t); return t.tv_sec * 1000.0 + t.tv_nsec / 1e6; }
 static std::atomic<int> g_fpsCap{0};                                // 0 = без лимита
 static void fpsLimit() {                                             // досыпаем до своего времени кадра (только поток, зовущий swap)
     int cap = g_fpsCap.load(std::memory_order_relaxed);
@@ -4164,7 +4191,23 @@ static uintptr_t swapHook(void *d, void *s) {
             g_fpsShownWorst = g_fpsWorst.load(); g_fpsFrames = 0; g_fpsWorst = 0; g_fpsWin = now;
         }
     }
-    return g_swapOrig(d, s);
+    int wi = g_wantInterval.load();                       // eglSwapInterval действует только из потока рендера
+    if (wi >= 0 && g_interval) g_interval(d, wi);
+    if (!g_diagOn.load(std::memory_order_relaxed)) return g_swapOrig(d, s);
+    double w0 = clockMs(CLOCK_MONOTONIC), c0 = clockMs(CLOCK_THREAD_CPUTIME_ID);
+    uintptr_t r = g_swapOrig(d, s);
+    double w1 = clockMs(CLOCK_MONOTONIC);
+    std::lock_guard<std::mutex> lk(g_diagMu);
+    int tid = (int)gettid();
+    if (!g_diagTid) g_diagTid = tid;
+    if (tid != g_diagTid) return r;
+    if (g_lastWall > 0 && g_frameMs.size() < 20000) {
+        g_frameMs.push_back((float)(w0 - g_lastWall));
+        g_cpuSum += c0 - g_lastCpu;
+        g_swapSum += w1 - w0;
+    }
+    g_lastWall = w0; g_lastCpu = c0;
+    return r;
 }
 static bool fpsItUnsafe(uintptr_t fn) {                              // Thumb-функция с IT-блоком в начале: Dobby переносит её неверно
     if (!(fn & 1)) return false;
@@ -4198,6 +4241,295 @@ static Str fpsRoute(const Params &q) {                               // on=1 в�
 #endif
 }
 
+#ifdef MGG_HAS_DOBBY
+// имя потока и его процессорное время (в тиках)
+static std::map<int, std::pair<Str, long>> threadTimes() {
+    std::map<int, std::pair<Str, long>> m;
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return m;
+    while (dirent *e = readdir(d)) {
+        int tid = atoi(e->d_name);
+        if (tid <= 0) continue;
+        FILE *f = fopen(("/proc/self/task/" + Str(e->d_name) + "/stat").c_str(), "r");
+        if (!f) continue;
+        char buf[512] = {0};
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        char *a = strchr(buf, '('), *b = strrchr(buf, ')');
+        unsigned long ut = 0, st = 0;
+        if (n && a && b && b > a && sscanf(b + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2)
+            m[tid] = {Str(a + 1, b), (long)(ut + st)};
+    }
+    closedir(d);
+    return m;
+}
+
+static Str fpsDiag(const Params &q) {
+    static std::mutex mu;
+    static std::map<int, std::pair<Str, long>> prev;
+    std::lock_guard<std::mutex> one(mu);
+    Str si = P(q, "si");
+    Str st = fpsRoute(Params{{"on", g_fpsOn ? "2" : "1"}});          // ставит хук, если его ещё нет
+    if (!g_swapOrig) return st;
+    if (!g_interval) { void *h = dlopen("libEGL.so", RTLD_NOW); if (h) g_interval = (IntervalFn)dlsym(h, "eglSwapInterval"); }
+    if (si == "0" || si == "1") { g_wantInterval = atoi(si.c_str()); return "vsync: запрос " + si + " принят\n"; }
+    if (!g_diagOn) {
+        {
+            std::lock_guard<std::mutex> lk(g_diagMu);
+            g_frameMs.clear(); g_cpuSum = g_swapSum = g_lastWall = 0; g_diagTid = 0;
+            g_winStart = clockMs(CLOCK_MONOTONIC);
+        }
+        prev = threadTimes();
+        g_diagOn = 1;
+        return "замер включён. Поиграй 20 секунд и нажми ещё раз.\n";
+    }
+    g_diagOn = 0;
+    std::vector<float> v; double cpu, swp, start; int tid;
+    {
+        std::lock_guard<std::mutex> lk(g_diagMu);
+        v.swap(g_frameMs);
+        cpu = g_cpuSum; swp = g_swapSum; tid = g_diagTid; start = g_winStart;
+        g_cpuSum = g_swapSum = g_lastWall = 0; g_diagTid = 0;
+        g_winStart = clockMs(CLOCK_MONOTONIC);
+    }
+    auto now = threadTimes();
+    double win = (clockMs(CLOCK_MONOTONIC) - start) / 1000.0;
+    if (v.empty()) { prev = now; return "кадров не поймано: eglSwapBuffers не вызывается (возможно, игра на Vulkan)\n"; }
+    double sum = 0; for (float x : v) sum += x;
+    std::sort(v.begin(), v.end());
+    double avg = sum / v.size();
+    char b[400];
+    snprintf(b, sizeof b, "кадров: %zu за %.1f с\nFPS средний: %.1f\nкадр: %.1f мс, 99%%: %.1f мс\nCPU потока рендера: %.1f мс/кадр\nвнутри swap: %.1f мс/кадр\nпоток рендера: %d, vsync-запрос: %d\n",
+             v.size(), win, 1000.0 / avg, avg, (double)v[(v.size() - 1) * 99 / 100], cpu / v.size(), swp / v.size(), tid, g_wantInterval.load());
+    Str o = b;
+    std::vector<std::pair<long, int>> top;
+    for (auto &kv : now) {
+        auto it = prev.find(kv.first);
+        if (it != prev.end()) top.push_back({kv.second.second - it->second.second, kv.first});
+    }
+    std::sort(top.rbegin(), top.rend());
+    double hz = (double)sysconf(_SC_CLK_TCK);
+    o += "самые загруженные потоки (% одного ядра):\n";
+    for (size_t i = 0; i < top.size() && i < 6; i++) {
+        snprintf(b, sizeof b, "  %3.0f%%  %s (%d)\n", 100.0 * top[i].first / hz / (win > 0 ? win : 1), now[top[i].second].first.c_str(), top[i].second);
+        o += b;
+    }
+    snprintf(b, sizeof b, "ядер: %ld\n", sysconf(_SC_NPROCESSORS_CONF));
+    o += b;
+    prev = now;
+    return o;
+}
+// ---------------------------------------------------------------- профайлер потока: сигнал ~200 раз/с, запоминаем PC и LR
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
+static const int kProfMax = 4000;
+static uintptr_t g_pPc[kProfMax], g_pLr[kProfMax];
+static std::atomic<int> g_pN{0}, g_pState{0};                  // 0 свободен, 1 идёт сбор, 2 готово
+
+static void profSignal(int, siginfo_t *, void *uc) {            // только запись в массив: безопасно внутри сигнала
+    int i = g_pN.load();
+    if (i >= kProfMax) return;
+#if defined(__arm__)
+    ucontext_t *u = (ucontext_t *)uc;
+    g_pPc[i] = u->uc_mcontext.arm_pc; g_pLr[i] = u->uc_mcontext.arm_lr;
+#else
+    (void)uc; g_pPc[i] = 0; g_pLr[i] = 0;
+#endif
+    g_pN = i + 1;
+}
+
+static void profCollect(int tid) {
+    const int sig = SIGRTMIN + 6;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = profSignal; sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(sig, &sa, nullptr);
+    clockid_t cpu = (clockid_t)((~(unsigned)tid << 3) | 6);     // часы CPU чужого потока
+    double last = clockMs(cpu), end = clockMs(CLOCK_MONOTONIC) + 15000;
+    while (clockMs(CLOCK_MONOTONIC) < end && g_pN < kProfMax) {
+        usleep(5000);
+        double now = clockMs(cpu);
+        if (now - last < 1.0) continue;                          // поток спит: не будим его
+        last = now;
+        if (syscall(SYS_tgkill, getpid(), tid, sig) != 0) break;
+    }
+    usleep(20000);
+    g_pState = 2;
+}
+
+static Str profTop(const std::map<Str, int> &m, int total, size_t max) {
+    std::vector<std::pair<int, Str>> v;
+    for (auto &kv : m) v.push_back({kv.second, kv.first});
+    std::sort(v.rbegin(), v.rend());
+    Str o; char b[16];
+    for (size_t i = 0; i < v.size() && i < max; i++) {
+        snprintf(b, sizeof b, "%5.1f%%  ", 100.0 * v[i].first / total);
+        o += b + v[i].second + "\n";
+    }
+    return o;
+}
+
+static Str profRoute(const Params &q) {
+    static std::mutex mu;
+    static Str name;
+    static std::map<int, std::pair<Str, long>> t0;
+    static double w0 = 0;
+    std::lock_guard<std::mutex> one(mu);
+    if (g_pState == 1) return "собираю: " + std::to_string(g_pN.load()) + " сэмплов, подожди (всего 15 с)\n";
+    if (g_pState == 0) {
+        Str want = P(q, "n", "MINECRAFT MAIN");
+        for (auto &kv : threadTimes()) {
+            if (kv.second.first.find(want) == Str::npos) continue;
+            name = kv.second.first; g_pN = 0; g_pState = 1;
+            t0 = threadTimes(); w0 = clockMs(CLOCK_MONOTONIC);
+            std::thread(profCollect, kv.first).detach();
+            return "профиль потока " + name + " пошёл. Играй 15 секунд, потом нажми ещё раз.\n";
+        }
+        return "поток не найден: " + want + "\n";
+    }
+    g_pState = 0;
+    // загрузка всех потоков с момента старта (потоки, созданные позже, считаются с нуля; завершившиеся не видны)
+    double sec = (clockMs(CLOCK_MONOTONIC) - w0) / 1000.0, hz = (double)sysconf(_SC_CLK_TCK);
+    std::vector<std::pair<long, Str>> th;
+    for (auto &kv : threadTimes()) {
+        auto it = t0.find(kv.first);
+        th.push_back({kv.second.second - (it != t0.end() ? it->second.second : 0), kv.second.first + " (" + std::to_string(kv.first) + ")"});
+    }
+    std::sort(th.rbegin(), th.rend());
+    char tb[64]; snprintf(tb, sizeof tb, "потоки за %.0f с (%% одного ядра):\n", sec);
+    Str threads = tb;
+    for (size_t i = 0; i < th.size() && i < 10; i++) {
+        snprintf(tb, sizeof tb, "  %3.0f%%  ", 100.0 * th[i].first / hz / (sec > 0 ? sec : 1));
+        threads += tb + th[i].second + "\n";
+    }
+    int n = g_pN;
+    if (!n) return "сэмплов нет\n";
+    Img im;
+    if (!loadImgFast(im)) return "библиотека игры не найдена\n";
+    std::map<Str, int> libs, fns, callers, other;
+    std::map<uintptr_t, Str> cache;
+    auto inGame = [&](uintptr_t a) { for (const Seg &g : im.segs) if (g.x && a >= g.s && a < g.e) return true; return false; };
+    auto fnName = [&](uintptr_t a) {
+        a &= ~(uintptr_t)1;
+        auto it = cache.find(a);
+        if (it != cache.end()) return it->second;
+        uintptr_t s = fnStart(im, a);
+        Str r = s ? "fn " + hx(s - im.base) : "около " + hx(a - im.base);
+        return cache[a] = r;
+    };
+    for (int i = 0; i < n; i++) {
+        uintptr_t pc = g_pPc[i], lr = g_pLr[i];
+        if (inGame(pc)) { libs[g_lib]++; fns[fnName(pc)]++; continue; }
+        Dl_info di; memset(&di, 0, sizeof di);
+        Str lib = "?", sym;
+        if (dladdr((void *)pc, &di) && di.dli_fname) { lib = mapBase(di.dli_fname); if (di.dli_sname) sym = di.dli_sname; }
+        libs[lib]++;
+        other[lib + " " + sym]++;
+        if (inGame(lr)) callers[fnName(lr) + "  -> " + lib + " " + sym]++;
+    }
+    return threads + "\nпоток " + name + ", сэмплов: " + std::to_string(n) + "\n\nбиблиотеки:\n" + profTop(libs, n, 8) +
+           "\nфункции игры (смещения):\n" + profTop(fns, n, 25) +
+           "\nигра вызывает системное (по LR, приблизительно):\n" + profTop(callers, n, 10) +
+           "\nвне игры:\n" + profTop(other, n, 10);
+}
+// ---------------------------------------------------------------- ядра: где работают MAIN и рендер, закрепление на быстрых
+#include <sched.h>
+static long cpuNum(int cpu, const char *file) {
+    char path[128]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/%s", cpu, file);
+    FILE *f = fopen(path, "r"); long v = 0;
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    return v;
+}
+static int threadCpu(int tid) {                                  // поле 39 в stat: ядро, где поток был последний раз
+    char path[64], buf[512] = {0}; snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f);
+    char *p = n ? strrchr(buf, ')') : nullptr;
+    if (!p) return -1;
+    p++;
+    for (int i = 0; i < 36 && p; i++) p = strchr(p + 1, ' ');
+    return p ? atoi(p) : -1;
+}
+static Str coresRoute(const Params &q) {
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu > 32) ncpu = 32;
+    std::vector<long> mx(ncpu); long low = LONG_MAX, high = 0;
+    for (int i = 0; i < ncpu; i++) { mx[i] = cpuNum(i, "cpuinfo_max_freq"); if (mx[i]) { low = std::min(low, mx[i]); high = std::max(high, mx[i]); } }
+    std::vector<std::pair<int, Str>> th;
+    for (auto &kv : threadTimes())
+        if (kv.second.first.find("MINECRAFT MAIN") != Str::npos || kv.second.first.find("Rendering Pool") != Str::npos) th.push_back({kv.first, kv.second.first});
+    if (th.empty()) return "потоки игры не найдены\n";
+    Str o; char b[160];
+    Str pin = P(q, "pin");
+    if (pin == "0" || pin == "1") {
+        if (pin == "1" && low >= high) return "не вижу разных ядер (частоты не читаются или все одинаковые)\n";
+        cpu_set_t set; CPU_ZERO(&set);
+        for (int i = 0; i < ncpu; i++) if (pin == "0" || mx[i] > low) CPU_SET(i, &set);
+        for (auto &t : th) {
+            int rc = sched_setaffinity(t.first, sizeof set, &set);
+            o += t.second + (rc == 0 ? (pin == "1" ? ": закреплён на быстрых\n" : ": ограничение снято\n") : ": отказ, " + Str(strerror(errno)) + "\n");
+        }
+        return o;
+    }
+    std::vector<std::vector<int>> hit(th.size(), std::vector<int>(ncpu, 0));
+    for (int s = 0; s < 100; s++) {
+        for (size_t k = 0; k < th.size(); k++) { int c = threadCpu(th[k].first); if (c >= 0 && c < ncpu) hit[k][c]++; }
+        usleep(10000);
+    }
+    o += "ядро: макс МГц / сейчас МГц\n";
+    for (int i = 0; i < ncpu; i++) { snprintf(b, sizeof b, "  cpu%d: %ld / %ld\n", i, mx[i] / 1000, cpuNum(i, "scaling_cur_freq") / 1000); o += b; }
+    for (size_t k = 0; k < th.size(); k++) {
+        o += th[k].second + " (за 1 с):";
+        for (int i = 0; i < ncpu; i++) if (hit[k][i]) { snprintf(b, sizeof b, " cpu%d=%d%%", i, hit[k][i]); o += b; }
+        o += "\n";
+    }
+    return o;
+}
+#else
+static Str coresRoute(const Params &) { return "сборка без Dobby\n"; }
+static Str profRoute(const Params &) { return "сборка без Dobby\n"; }
+static Str fpsDiag(const Params &) { return "сборка без Dobby: замер недоступен\n"; }
+#endif
+
+// ---------------------------------------------------------------- FPS-пресет: правит только те ключи options.txt, что уже есть в файле
+static Str presetRoute(const Params &q) {
+    Str found; size_t n = 0;
+    for (const Str &r : fileRoots()) findFile(r, "options.txt", 7, found, n);
+    size_t b = found.find('/');
+    if (b == Str::npos) return "options.txt не найден\n";
+    Str path = found.substr(b, found.find('\n', b) - b);
+    while (!path.empty() && (path.back() == ' ' || path.back() == '\r')) path.pop_back();
+    Str saved = path + ".mgg.fps", cur;
+    bool undo = P(q, "undo") == "1";
+    if (undo) {
+        if (!readFile(saved, cur) || cur.empty()) return "копии до пресета нет\n";
+        if (!writeFile(path, cur)) return "не удалось записать файл\n";
+    } else {
+        if (!readFile(path, cur) || cur.empty()) return "не могу прочитать " + path + "\n";
+        Str old;
+        if (!readFile(saved, old) && !writeFile(saved, cur)) return "не могу сохранить копию, ничего не менял\n";
+        static const char *set[][2] = {{"gfx_viewdistance", "80"}, {"gfx_fancygraphics", "0"}, {"gfx_fancyskies", "0"},
+                                       {"gfx_smoothlighting", "0"}, {"gfx_transparentleaves", "0"}, {"gfx_msaa", "1"}};
+        Str report;
+        for (auto &kv : set) {
+            Str key = Str(kv[0]) + ":";
+            size_t at = cur.compare(0, key.size(), key) == 0 ? 0 : cur.find("\n" + key);
+            if (at == Str::npos) { report += Str("  нет в файле: ") + kv[0] + "\n"; continue; }
+            if (cur[at] == '\n') at++;
+            size_t from = at + key.size(), to = cur.find_first_of("\r\n", from);
+            if (to == Str::npos) to = cur.size();
+            report += Str("  ") + kv[0] + ": " + cur.substr(from, to - from) + " -> " + kv[1] + "\n";
+            cur.replace(from, to - from, kv[1]);
+        }
+        if (!writeFile(path, cur)) return "не удалось записать файл\n";
+        found = report;
+    }
+    if (P(q, "exit") == "1") std::thread([]() { usleep(1500000); _exit(0); }).detach();   // закрываемся, чтобы игра не перезаписала файл
+    return (undo ? Str("настройки до пресета возвращены\n") : "записано в " + path + "\n" + found) +
+           (P(q, "exit") == "1" ? "игра закроется через секунду, запусти снова\n" : "");
+}
+
 static Str capRoute(const Params &q) {
 #ifdef MGG_HAS_DOBBY
     int v = atoi(P(q, "v", "0").c_str());
@@ -4215,6 +4547,9 @@ static Str capRoute(const Params &q) {
 
 static Str route(const Str &path, const Params &q) {
     if (path == "cap") return capRoute(q);
+    if (path == "fpsdiag") return fpsDiag(q);
+    if (path == "prof") return profRoute(q);
+    if (path == "cores") return coresRoute(q);
     if (path == "fps") return fpsRoute(q);                             // без g_mu и без образа библиотеки: опрос раз в секунду не ждёт долгие команды
     std::lock_guard<std::mutex> lk(g_mu);
     if (path == "ls" || path == "cat" || path == "grep" || path == "setkey" || path == "freplace" || path == "frestore") return fileRoute(path, q);
@@ -4223,6 +4558,7 @@ static Str route(const Str &path, const Params &q) {
     if (path == "libs" || path == "libsel") return libRoute(path, q);
     if (path.compare(0, 2, "cs") == 0) return csRoute(path, q);
     if (path.compare(0, 3, "dex") == 0) return dexRoute(path, q);
+    if (path == "preset") return presetRoute(q);
     if (path == "wplayer") return worldPlayer();
     if (path == "wmob") return worldMob();
     if (path == "wblock") return worldBlock();
