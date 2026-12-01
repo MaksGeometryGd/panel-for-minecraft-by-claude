@@ -3403,6 +3403,12 @@ input,select{padding:3px 5px;margin:1px 0}
 .fn,.fn.c{padding:3px 5px;margin:1px 0;font-size:11px;border:1px solid var(--line)}.fn .nm{font-weight:400}
 .sw,.fn.c .sw{width:22px;height:12px}.sw::after,.fn.c .sw::after{width:8px;height:8px;top:2px;left:2px}.sw.on::after,.fn.c .sw.on::after{transform:translateX(10px)}
 .seg{padding:1px;margin:3px 0}.seg button{padding:3px;font-weight:400}
+.cx{flex:none;width:26px;margin-left:auto;text-align:center;font:700 13px sans-serif;color:var(--dim);transform:rotate(180deg);cursor:pointer}
+.cx.o{transform:none}.card h3 .hr+.cx{margin-left:4px}
+.card{border:0;background:none;padding:0;margin:2px 0}details.card{background:var(--card)}
+.card h3{background:var(--card);border:1px solid var(--line);padding:4px 5px;margin:0;color:var(--tx);font-size:11px}
+.sw.on,.fn.c .sw.on{background:#4f8a4f}.sw.on::after{background:#fff}
+#out{min-height:0;max-height:16vh}.tb{flex-direction:row;width:auto}.tb button{width:24px;flex:none;height:24px}
 </style></head><body>
 <svg style="position:absolute;width:0;height:0" aria-hidden="true"><defs>
 <symbol id="i-bolt" viewBox="0 0 24 24"><path class="fi" d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></symbol>
@@ -3439,7 +3445,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
 <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
 </defs></svg>
-<div id=top><pre id=out>MGG готов. Открой вкладку «Функции».</pre>
+<div id=top style="display:none"><pre id=out></pre>
 <div class=tb><button class=s title="Копировать" onclick="cp()"><svg class=ic><use href="#i-copy"/></svg></button><button class=s title="Размер" onclick="document.getElementById('out').classList.toggle('big')"><svg class=ic><use href="#i-expand"/></svg></button></div></div>
 
 <div class=pg id=pn>
@@ -3564,7 +3570,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class=seg style="margin:5px 0"><button id=lgm class=on onclick="libGrp('m')">Minecraft</button><button id=lgc onclick="libGrp('c')">Кастомные</button><button id=lgo onclick="libGrp('o')">Другое</button></div>
 <small id=lnote></small><div id=ll></div></div>
 </div>
-<details class=card open><summary><svg class=ic><use href="#i-hex"/></svg>Константы в коде<svg class=ic><use href="#i-plus"/></svg></summary><div>
+<details class=card><summary><svg class=ic><use href="#i-hex"/></svg>Константы в коде<svg class=ic><use href="#i-plus"/></svg></summary><div>
 <input id=cv placeholder="число (например 13 или 0xD)"><input id=cv2 placeholder="второе число рядом (необязательно)">
 <input id=cw placeholder="окно, байт (по умолч. 768)">
 <button onclick="call('constfind',{v:v('cv'),v2:v('cv2'),w:v('cw')||768,max:60})"><svg class=ic><use href="#i-search"/></svg>Найти в коде</button>
@@ -3584,6 +3590,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <input id=ha placeholder="смещение, hex"><input id=hn placeholder="байт (128)"><button class=s onclick="call('hex',{a:v('ha'),n:v('hn')||128})"><svg class=ic><use href="#i-hex"/></svg>Hex</button>
 <input id=da placeholder="смещение, hex"><input id=dn placeholder="команд (24)"><button class=s onclick="call('dis',{a:v('da'),n:v('dn')||24})"><svg class=ic><use href="#i-code"/></svg>Дизассемблер Thumb</button></div></details>
 <details class=card><summary><svg class=ic><use href="#i-save"/></svg>Патчи<svg class=ic><use href="#i-plus"/></svg></summary><div>
+<div class=grid2><button class=d onclick="call('rollall',{})">Откатить всё</button><button class=s onclick="call('unlock',{})">Снять блок краша</button></div>
 <input id=pa placeholder="смещение, hex"><input id=pb placeholder="байты: 00 20 70 47">
 <span class=lb>Заготовки (в начало функции: она сразу вернёт значение)</span>
 <div class="pre sm" id=pbs32><button class=s onclick="pbv('00 20 70 47','OFF: вернуть 0')">OFF (0)</button><button class=s onclick="pbv('01 20 70 47','ON: вернуть 1')">ON (1)</button><button class=s onclick="pbv('64 20 70 47','вернуть 100')">100</button><button class=s onclick="pbv('70 47','return: выйти сразу')">RET</button><button class=s onclick="pbv('00 BF','NOP (2 байта)')">NOP</button></div>
@@ -3655,9 +3662,9 @@ input,select{padding:3px 5px;margin:1px 0}
 <button id=bn class="nav on" onclick="tab('n')"><span class=bx><svg class=ic><use href="#i-bolt"/></svg></span>Функции</button>
 <button id=bm class=nav onclick="tab('m')"><span class=bx><svg class=ic><use href="#i-mem"/></svg></span>Mem</button>
 <button id=bl class=nav onclick="tab('l')"><span class=bx><svg class=ic><use href="#i-lib"/></svg></span>Lib</button>
-<button id=bd class=nav onclick="tab('d')"><span class=bx><svg class=ic><use href="#i-dex"/></svg></span>Dex</button>
-<button id=bf class=nav onclick="tab('f')"><span class=bx><svg class=ic><use href="#i-file"/></svg></span>File</button>
-<button id=bs class=nav onclick="tab('s')"><span class=bx><svg class=ic><use href="#i-safe"/></svg></span>Safe</button>
+<button id=bd class=nav style="display:none" onclick="tab('d')"><span class=bx><svg class=ic><use href="#i-dex"/></svg></span>Dex</button>
+<button id=bf class=nav style="display:none" onclick="tab('f')"><span class=bx><svg class=ic><use href="#i-file"/></svg></span>File</button>
+<button id=bs class=nav style="display:none" onclick="tab('s')"><span class=bx><svg class=ic><use href="#i-safe"/></svg></span>Safe</button>
 <button id=bt class=nav onclick="tab('t')"><span class=bx><svg class=ic><use href="#i-palette"/></svg></span>Тема</button>
 <button id=bF class=nav style="display:none" onclick="pcOpen()"><span class=bx><b style="font-size:15px">F</b></span>PC</button></aside>
 <iframe id=pcf></iframe>
@@ -3686,7 +3693,7 @@ return '<div><span class=ad>'+m[1]+'</span>: '+m[2].replace(/([0-9A-F]{2})/g,x=>
 const c=cls(l);if(c)return '<div class='+c+'>'+esc(l)+'</div>';
 return '<div>'+tok(l)+'</div>'}
 let RAW='';
-function paint(t){out.innerHTML=t.replace(/\n$/,'').split('\n').map(paintLine).join('')}
+function paint(t){document.getElementById('top').style.display=t.trim()?'':'none';out.innerHTML=t.replace(/\n$/,'').split('\n').map(paintLine).join('')}
 Object.defineProperty(out,'textContent',{configurable:true,get(){return RAW},set(v){RAW=String(v);paint(RAW)}});
 async function symFind(){document.getElementById('sys').textContent='ищу…';const t=await api('sym',{s:v('sq'),all:v('sk'),max:300});
 hRender('syr','sys',t,(r,c)=>{hTx(r,c[0]+'  '+(c[4]||c[3])+'  ['+c[2]+', '+c[1]+' Б]','var(--cl)');r.style.cursor='pointer';r.onclick=()=>{for(const i of ['ka','pa','da','ha','fa','ca'])document.getElementById(i).value=c[0].replace('0x','');out.textContent='смещение '+c[0]+' → в поля хука, патча, дизассемблера и hex'}},40)}
@@ -3755,6 +3762,12 @@ function preset(ac,bg,cd,hl){document.getElementById('c_ac').value=ac;document.g
 (function(){let t=null;try{t=JSON.parse(localStorage.getItem('mggTheme3'))}catch(e){}t=t||['#3a3a3a','#202020','#262626','#6a9955',0];
 document.getElementById('c_ac').value=t[0];document.getElementById('c_bg').value=t[1];document.getElementById('c_card').value=t[2];document.getElementById('c_hl').value=t[3];document.getElementById('c_r').value=t[4];applyTheme(false)})();
 const SL=[{s:'fov',t:'Fov changer',min:30,max:150,def:70,opt:'gfx_field_of_view',h:'Mem: найди текущий FOV как float (например 70), смени в настройках, сузь → «Привязать».'}];
+function collapse(){for(const card of document.querySelectorAll('#pn .card')){if(card.dataset.c)continue;card.dataset.c=1;
+const t=card.querySelector(':scope>.fn.c'),h=card.querySelector(':scope>h3'),top=t||h;if(!top)continue;
+const body=document.createElement('div');body.hidden=true;for(const e of [...card.children])if(e!==top&&e!==h)body.appendChild(e);
+if(t&&h)h.style.display='none';if(!body.childElementCount)continue;card.appendChild(body);
+const b=document.createElement('span');b.className='cx';b.textContent='^';
+b.onclick=ev=>{ev.stopPropagation();body.hidden=!body.hidden;b.classList.toggle('o',!body.hidden)};top.appendChild(b)}}
 function slotInit(){const d=document.getElementById('sl');d.textContent='';for(const x of SL){const c=document.createElement('div');c.className='card';
 c.innerHTML=`<h3><svg class=ic><use href="#i-eye"/></svg>${x.t}</h3><div class=rg><input type=range id=r_${x.s} min=${x.min} max=${x.max} value=${x.def} oninput="document.getElementById('rv_${x.s}').textContent=this.value"><b id=rv_${x.s}>${x.def}</b></div>
 <div class=grid3><button onclick="slA('${x.s}')">Применить</button><button class=s onclick="slS('${x.s}')">Снять</button><button class=s onclick="slO('${x.s}')">options.txt</button></div>
@@ -3926,7 +3939,7 @@ d.appendChild(w)}}
 async function preGo(id,on){PRV[id]={a:v('pa_'+id),s:v('ps_'+id),v:v('pv_'+id)};await call('pre',{id:id,on:on,a:PRV[id].a,s:PRV[id].s,v:PRV[id].v});prl()}
 let PCM='off';
 function pcUi(m){PCM=m;document.getElementById('bF').style.display=m=='pc'?'':'none';document.querySelectorAll('#pcseg button').forEach((b,i)=>b.className=(i==1)==(m=='pc')?'on':'')}
-async function pcSet(m){await call('uimode',{m:m});pcUi(m)}
+async function pcSet(m){await api('uimode',{m:m});pcUi(m)}
 async function pcInit(){pcUi((await api('uimode',{})).trim()=='pc'?'pc':'off')}
 function pcOpen(){if(window.MGGJ&&MGGJ.openF){MGGJ.openF();return}const f=document.getElementById('pcf');if(!f.getAttribute('src'))f.src='/pc?t='+encodeURIComponent(T)+'&embed=1';f.style.display='block'}
 function pcClose(){document.getElementById('pcf').style.display='none'}
@@ -3934,7 +3947,7 @@ window.addEventListener('message',e=>{if(e.data==='pcclose')pcClose()});
 function plP(w,h){document.getElementById('plw').value=w;document.getElementById('plh').value=h;if(PL)plSend(1)}
 function azP(w,h,d){document.getElementById('azw').value=w;document.getElementById('azh').value=h;document.getElementById('azd').value=d;if(AZ)azSend(1)}
 async function syncAll(){try{const p=(await api('state')).split('\x1e');azUi(p[0]);plUi(p[1]);vmUi(p[2]);if(p[7])fpUi(p[7]);if(document.getElementById('fl').offsetParent!==null&&p[6]!==window.FLC)fnl()}catch(e){}}
-setInterval(()=>{if(!document.hidden&&document.getElementById('vms').offsetParent!==null)syncAll()},3000);api('warm');fnl();libLoad();slotInit();zSet();azInit();plInit();vmInit();prl();pcInit();
+setInterval(()=>{if(!document.hidden&&document.getElementById('vms').offsetParent!==null)syncAll()},3000);api('warm');fnl();libLoad();slotInit();collapse();zSet();azInit();plInit();vmInit();prl();pcInit();
 </script></body></html>)MGG";
 
 // PC-меню функций: отдельная страница /pc (открывается из панели во вкладке F и из оверлей-кнопки F)
@@ -3988,6 +4001,21 @@ html.fm #cv{top:0;bottom:0;overflow:hidden}
 html.fm.tb #cv{top:38px}
 html.fm #gear{display:flex;position:fixed;right:8px;top:8px;width:32px;height:32px;border-radius:50%;background:var(--hd);color:#fff;align-items:center;justify-content:center;font-size:17px;opacity:.85;z-index:99999}
 html.fm.tb #gear{top:44px}
+/* минимализм */
+:root{--hd:#333!important;--a:.9!important;--lh:0px!important}
+*{border-radius:0!important;box-shadow:none!important}
+body{font-size:11px}
+#bar{height:28px;background:#1e1e1e;border:0}#cv{top:28px;bottom:0}#log{display:none}
+#bar b,#hdc,#bar label,#rst,#cpy,#lg,#op{display:none}
+#bar button,#bar input[type=search]{height:22px;background:#2a2a2a;border:1px solid #444}
+.win{width:124px;background:rgba(32,32,32,var(--a))}
+.hd{height:18px;font-size:11px;font-weight:400;letter-spacing:0}.hd i{display:none}
+.mod{min-height:19px;font-size:10.5px;justify-content:flex-start;padding:0 18px 0 6px;border:0}
+.mod.on{background:#4a6b4a}.mod .sb,.ib{display:none}
+.info{display:none}
+.set button{background:#383838}.set input,.set select{background:#181818;border:1px solid #444}
+html.fm #gear{width:24px;height:24px;font-size:13px;background:#333}
+html.fm.tb #cv{top:28px}html.fm.tb #gear{top:32px}
 </style></head><body>
 <div id=gear>⚙</div>
 <div id=bar><b>F</b><input id=q type=search placeholder="поиск">
@@ -4052,18 +4080,8 @@ preMod('Игрок','noclip','Noclip','1'),
  {t:'btns',b:[['Привязать',()=>call('csbind',{s:'chunk',a:gv('chunk','a')})],['Статус',()=>call('csinfo',{s:'chunk'})]]}]},
 preMod('Камера','vibrant','Vibrant Visuals','1'),
 preMod('Камера','viewdist','Лимит чанков (хук)','96'),
-{c:'Система',id:'lim',n:'Лимиты (константы)',k:'set',
- set:[{id:'f1',l:'число 1',t:'in',d:'30'},{id:'f2',l:'число 2',t:'in',d:'110'},{id:'t',l:'тип',t:'sel',o:[['f','float'],['i','int']],d:'f'},
- {t:'btns',b:[['Найти пару',()=>call('fpair',{f1:gv('lim','f1'),f2:gv('lim','f2'),t:gv('lim','t')})],['Только число 1',()=>call('fpair',{f1:gv('lim','f1'),t:gv('lim','t')})]]},
- {id:'a',l:'адрес',t:'in',d:'',ph:'hex из списка'},{id:'n',l:'новое',t:'in',d:''},
- {t:'btns',b:[['Применить',()=>call('fset',{a:gv('lim','a'),f:gv('lim','n'),t:gv('lim','t'),k:0})],['Запомнить',()=>call('fset',{a:gv('lim','a'),f:gv('lim','n'),t:gv('lim','t'),k:1})],['Откат',()=>call('undo',{a:gv('lim','a')})]]}]},
 {c:'Система',id:'fps',n:'FPS-монитор',st:()=>S.fps.startsWith('1')?1:0,sub:()=>{const a=S.fps.split(' ');return a[0]=='1'?'FPS '+a[1]+' · худший '+a[2]+' мс':''},
- tg:on=>call('fps',{on:on?1:0}),live:1},
-{c:'Система',id:'gms',n:'Слоты GameMode',k:'act',run:()=>call('gmslots',{n:40})},
-{c:'Система',id:'hk',n:'Хуки и патчи',k:'set',
- set:[{id:'fnn',l:'имя функции',t:'in',d:'Грани'},{t:'btns',b:[['Патчи → функция',()=>call('fnsave',{n:gv('hk','fnn')}).then(refresh)]]},
- {t:'btns',b:[['Список хуков',()=>call('hooks',{})],['Запомнить',()=>call('hooksave',{})],['Загрузить',()=>call('hookload',{})]]},
- {t:'btns',b:[['Удалить сохранённые',()=>call('hookclear',{})],['Патчи сессии',()=>call('patches',{})],['Сохранённые патчи',()=>call('saved',{})]]}]}
+ tg:on=>call('fps',{on:on?1:0}),live:1}
 ];
 const CATS=['Мир','Игрок','Камера','Global','Система'];
 const DEF={};for(const m of MODS){DEF[m.id]={};for(const f of m.set||[])if(f.id)DEF[m.id][f.id]=f.d==null?'':f.d}
