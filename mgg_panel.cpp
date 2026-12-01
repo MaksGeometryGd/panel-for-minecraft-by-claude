@@ -1074,9 +1074,30 @@ static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
     if (s.mode == 3 && s.arg >= 0 && s.arg < 8) a[s.arg] = s.val;
     uintptr_t vblk = 0;
     if (s.mode == 7 && !g_inArea && a[1] > 0x10000) vblk = veinPre(a[0], a[1]);   // тип блока читаем до слома
+    int behind[3];                                             // за стеной: вместо клика по грани ставим с обратной стороны блока
+    if (s.mode == 10 && !g_inArea && a[1] > 0x10000 && (a[2] & 0xFF) <= 5 && guarded(behind, (const void *)a[1], 12)) {
+        static const int Out[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
+        int f = (int)(a[2] & 0xFF), d = (int)s.val; d = d < 1 ? 1 : d > 4 ? 4 : d;
+        for (int i = 0; i < 3; i++) behind[i] -= (d - 1) * Out[f][i];   // d = толщина стены
+        a[1] = (uintptr_t)behind;
+        a[2] = (a[2] & ~(uintptr_t)0xFF) | (uintptr_t)(f ^ 1);          // противоположная грань
+    }
     uintptr_t r = ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
     if (s.mode == 9) probeLog(s.arg, a, r);
     if (s.mode == 7 && vblk && (r & 0xFF)) veinPost(s.orig, a, vblk);
+    if (s.mode == 11 && !g_inArea && (r & 0xFF) && a[1] > 0x10000 && (a[2] & 0xFF) <= 5) {   // линия: продолжаем постановку наружу от грани
+        int p[3];
+        if (guarded(p, (const void *)a[1], 12) && p[0] > -30000000 && p[0] < 30000000 && p[2] > -30000000 && p[2] < 30000000) {
+            static const int Out[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};   // нормаль грани
+            int f = (int)(a[2] & 0xFF), len = (int)s.val; len = len < 2 ? 2 : len > 8 ? 8 : len;
+            g_inArea = true;
+            for (int k = 1; k < len; k++) {
+                int q[3] = {p[0] + k * Out[f][0], p[1] + k * Out[f][1], p[2] + k * Out[f][2]};
+                ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))s.orig)(a[0], (uintptr_t)q, a[2], a[3], a[4], a[5], a[6], a[7]);
+            }
+            g_inArea = false;
+        }
+    }
     if (s.mode == 4 && !g_inArea && (r & 0xFF) && a[1] > 0x10000) {   // слом вокруг: оригинал уже сломал блок, ломаем соседей
         int p[3];
         if (guarded(p, (const void *)a[1], 12) && p[0] > -30000000 && p[0] < 30000000 && p[2] > -30000000 && p[2] < 30000000) {
@@ -1142,7 +1163,7 @@ static Str hooksList() {
     for (int i = 0; i < 16; i++) {
         const Slot &s = g_slots[i];
         if (!s.used) continue;
-        const char *m = s.mode == 0 ? "лог" : s.mode == 1 ? "ret" : s.mode == 2 ? "set" : s.mode == 3 ? "арг" : s.mode == 4 ? "area" : s.mode == 5 ? "зона" : s.mode == 6 ? "place" : s.mode == 7 ? "vein" : s.mode == 9 ? "запись" : "vtick";
+        const char *m = s.mode == 0 ? "лог" : s.mode == 1 ? "ret" : s.mode == 2 ? "set" : s.mode == 3 ? "арг" : s.mode == 4 ? "area" : s.mode == 5 ? "зона" : s.mode == 6 ? "place" : s.mode == 7 ? "vein" : s.mode == 10 ? "за стеной" : s.mode == 11 ? "линия" : s.mode == 9 ? "запись" : "vtick";
         uint32_t c = s.calls.load(); double sec = (now - s.t0) / 1000.0; char t[64];
         snprintf(t, sizeof t, "%.1f", sec > 0.5 ? c / sec : 0.0);
         out += "#" + std::to_string(i) + " " + hx(s.off) + (s.arm ? " ARM" : " T") + " режим=" + m + (s.mode == 3 ? " арг=" + std::to_string(s.arg) : Str()) + " val=" + hx(s.val) + " вызовов=" + std::to_string(c) + " (" + t + "/с)\n   арги:";
@@ -1328,7 +1349,7 @@ static Str preSet(const Img &im, const Params &q) {
     uintptr_t base = off & ~(uintptr_t)1; int use = -1;
     if (it != g_preSlot.end() && g_slots[it->second].used) { if (g_slots[it->second].off == base) use = it->second; else g_slots[it->second].mode = 0; }
     if (use < 0) for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == base) {
-        if (g_slots[i].mode == 5 || g_slots[i].mode == 6) return "на этом адресе уже стоит Multiple destroy/place\n";
+        if (g_slots[i].mode == 5 || g_slots[i].mode == 6 || g_slots[i].mode == 10 || g_slots[i].mode == 11) return "на этом адресе уже стоит Multiple destroy/place\n";
         use = i; break;
     }
     if (use >= 0) { g_slots[use].mode = 1; g_slots[use].val = w; g_preSlot[id] = use; return Str("включено: ") + pp->name + " = " + vs + " (хук #" + std::to_string(use) + ")\n"; }
@@ -3468,6 +3489,12 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class=row><b style="align-self:center">слот</b><select id=plsl><option>6</option><option selected>7</option><option>8</option></select></div>
 <small>Слот 7 = buildBlock; не ставит — 6 или 8.</small></details>
 </div>
+<div class=card><h3>Wall place</h3>
+<div class="fn c" onclick="bpGo('wall')"><div class=nm>Wall place<div class=sub>ставит за стеной</div></div><div class=sw id=wpsw></div></div>
+<div class=zr><b>стена</b><select id=wpv><option>1</option><option>2</option><option>3</option><option>4</option></select></div></div>
+<div class=card><h3>Линия</h3>
+<div class="fn c" onclick="bpGo('line')"><div class=nm>Линия (мост)<div class=sub>продолжает постановку</div></div><div class=sw id=lnsw></div></div>
+<div class=zr><b>длина</b><select id=lnv><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></div></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>FPS-монитор</h3>
 <div class="fn c" onclick="fpGo()"><div class=nm>FPS<div class=sub id=fps>выключен</div></div><div class=sw id=fpsw></div></div>
 <div class=grid2><button onclick="call('cap',{v:30})">Лимит 30</button><button class=s onclick="call('cap',{v:0})">Без лимита</button></div>
@@ -3914,6 +3941,9 @@ let PL=0;
 async function plInit(){plUi(await api('place',{on:2}))}
 async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('plsl')});syncAll()}
 function plGo(){plSend(PL?0:1)}
+let BP='0';
+function bpUi(t){BP=t.trim().split(' ')[0];document.getElementById('wpsw').className='sw '+(BP=='w'?'on':'');document.getElementById('lnsw').className='sw '+(BP=='l'?'on':'')}
+async function bpGo(m){const was=BP==(m=='wall'?'w':'l');await call('bplace',was?{on:0}:{on:1,m:m,v:v(m=='wall'?'wpv':'lnv'),s:v('plsl')});bpUi(await api('bplace',{on:2}));plInit()}
 let FP=0;
 function fpUi(t){const a=t.trim().split(' ');FP=a[0]=='1'?1:0;document.getElementById('fps').textContent=FP?'FPS '+a[1]+' · худший кадр '+a[2]+' мс':'выключен';document.getElementById('fpsw').className='sw '+(FP?'on':'')}
 async function fpGo(){const t=await call('fps',{on:FP?0:1});if(/^[01] /.test(t))fpUi(t)}
@@ -3947,7 +3977,7 @@ window.addEventListener('message',e=>{if(e.data==='pcclose')pcClose()});
 function plP(w,h){document.getElementById('plw').value=w;document.getElementById('plh').value=h;if(PL)plSend(1)}
 function azP(w,h,d){document.getElementById('azw').value=w;document.getElementById('azh').value=h;document.getElementById('azd').value=d;if(AZ)azSend(1)}
 async function syncAll(){try{const p=(await api('state')).split('\x1e');azUi(p[0]);plUi(p[1]);vmUi(p[2]);if(p[7])fpUi(p[7]);if(document.getElementById('fl').offsetParent!==null&&p[6]!==window.FLC)fnl()}catch(e){}}
-setInterval(()=>{if(!document.hidden&&document.getElementById('vms').offsetParent!==null)syncAll()},3000);api('warm');fnl();libLoad();slotInit();collapse();zSet();azInit();plInit();vmInit();prl();pcInit();
+setInterval(()=>{if(!document.hidden&&document.getElementById('vms').offsetParent!==null)syncAll()},3000);api('warm');fnl();libLoad();slotInit();collapse();zSet();azInit();plInit();vmInit();prl();pcInit();api('bplace',{on:2}).then(bpUi);
 </script></body></html>)MGG";
 
 // PC-меню функций: отдельная страница /pc (открывается из панели во вкладке F и из оверлей-кнопки F)
@@ -4061,6 +4091,10 @@ const MODS=[
  {t:'btns',b:[['Запомнить дерево',()=>call('vein',{learn:1})],['Стоп',()=>call('vein',{learn:0})],['Сбросить',()=>call('vein',{clear:1})]]},
  {t:'btns',b:[['Сервер вкл',()=>call('vein',{sv:1})],['Сервер выкл',()=>call('vein',{sv:0})],['Статус',()=>call('vein',{on:2})]]},
  {t:'btns',b:[['Записать добычу',()=>call('vein',{probe:1})],['Показать запись',()=>call('vein',{probe:2})]]}]},
+{c:'Мир',id:'wp',n:'Wall place',st:()=>(S.bp||'').startsWith('w')?1:0,sub:()=>'',
+ tg:on=>call('bplace',on?{on:1,m:'wall',v:gv('wp','v')}:{on:0}),live:1,set:[{id:'v',l:'стена',t:'sel',o:[1,2,3,4],d:1}]},
+{c:'Мир',id:'ln',n:'Линия (мост)',st:()=>(S.bp||'').startsWith('l')?1:0,sub:()=>'',
+ tg:on=>call('bplace',on?{on:1,m:'line',v:gv('ln','v')}:{on:0}),live:1,set:[{id:'v',l:'длина',t:'sel',o:[2,3,4,6,8],d:4}]},
 preMod('Мир','timefreeze','Заморозка времени','0'),
 preMod('Мир','weather','Погода: заморозка','0'),
 preMod('Игрок','reach','Reach','7.0'),
@@ -4091,7 +4125,7 @@ function GL(){return S.fn.map(r=>{const prof=r.st[0]=='P',s=prof?r.st[1]:r.st;re
 const ALL=()=>MODS.concat(GL());
 async function run(m){if(m.k=='act'){m.run();return}if(m.k=='set'){toggleOpen(m);return}const on=m.st()!==1;await m.tg(on);await refresh()}
 function liveSend(m){if(m.live&&m.st&&m.st()===1)m.tg(true).then(refresh)}
-function toggleOpen(m){OPN[m.id]=!OPN[m.id];SV('mggPcOpen',OPN);const r=ROW[m.id];if(r&&r.set){r.set.hidden=!OPN[m.id];if(r.ar)r.ar.classList.toggle('o',!!OPN[m.id])}rep()}
+function toggleOpen(m){OPN[m.id]=!OPN[m.id];SV('mggPcOpen',OPN);const r=ROW[m.id];if(r&&r.set){r.set.hidden=!OPN[m.id];if(r.ar)r.ar.classList.toggle('o',!!OPN[m.id])}fitAll();rep()}
 function toggleInfo(m){INF[m.id]=!INF[m.id];const r=ROW[m.id];if(r&&r.info){r.info.hidden=!INF[m.id];r.ib.classList.toggle('o',!!INF[m.id])}rep()}
 function syncInputs(m){const r=ROW[m.id];if(!r||!r.set)return;r.set.querySelectorAll('[data-f]').forEach(e=>{e.value=gv(m.id,e.dataset.f)})}
 function mkSet(m){const box=document.createElement('div');box.className='set';box.hidden=!OPN[m.id];
@@ -4127,11 +4161,16 @@ function build(){const pl=$('pl');pl.textContent='';ROW={};NOTES=[];WINS={};cons
 function autoPlace(){const cv=$('cv'),cols=Math.max(1,Math.floor((cv.clientWidth/UI.zm-8)/140)),h=new Array(cols).fill(8);
  for(const c of CATS){const o=WINS[c];if(!o)continue;let p=POS[c];
   if(!p){let k=0;for(let i=1;i<cols;i++)if(h[i]<h[k])k=i;p=[8+k*140,h[k]];h[k]+=o.w.offsetHeight+8}
-  o.w.style.left=p[0]+'px';o.w.style.top=p[1]+'px'}}
+  o.w.style.left=p[0]+'px';o.w.style.top=p[1]+'px';fit(c)}}
+// окно целиком остаётся на экране; если оно выше экрана, список прокручивается
+function fit(c){const o=WINS[c];if(!o)return;const cv=$('cv'),W=cv.clientWidth/UI.zm,H=cv.clientHeight/UI.zm;if(W<50||H<50)return;
+ o.body.style.maxHeight=Math.max(40,H-o.hd.offsetHeight)+'px';o.body.style.overflowY='auto';
+ o.w.style.left=Math.max(0,Math.min(o.w.offsetLeft,W-o.w.offsetWidth))+'px';o.w.style.top=Math.max(0,Math.min(o.w.offsetTop,H-o.w.offsetHeight))+'px'}
+function fitAll(){for(const c in WINS)fit(c)}
 function dragInit(c){const o=WINS[c],hd=o.hd;let sx,sy,ox,oy,mv=false,on=false;
  hd.onpointerdown=e=>{o.w.style.zIndex=++ZI;on=true;mv=false;sx=e.clientX;sy=e.clientY;ox=o.w.offsetLeft;oy=o.w.offsetTop;hd.setPointerCapture(e.pointerId)};
  hd.onpointermove=e=>{if(!on)return;const dx=(e.clientX-sx)/UI.zm,dy=(e.clientY-sy)/UI.zm;if(Math.abs(dx)+Math.abs(dy)>4)mv=true;if(mv){o.w.style.left=Math.max(0,ox+dx)+'px';o.w.style.top=Math.max(0,oy+dy)+'px'}};
- hd.onpointerup=e=>{if(!on)return;on=false;if(mv){POS[c]=[o.w.offsetLeft,o.w.offsetTop];SV('mggPcPos',POS)}else{COL[c]=!COL[c];SV('mggPcCol',COL);o.body.hidden=!!COL[c]}rep()}}
+ hd.onpointerup=e=>{if(!on)return;on=false;if(mv){fit(c);POS[c]=[o.w.offsetLeft,o.w.offsetTop];SV('mggPcPos',POS)}else{COL[c]=!COL[c];SV('mggPcCol',COL);o.body.hidden=!!COL[c];fit(c)}rep()}}
 function paint(){for(const c of CATS){const o=WINS[c];if(!o)continue;let on=0,tot=0;
   for(const m of o.ms){const r=ROW[m.id];if(!r)continue;const s=m.st?m.st():0;
    if(m.st){tot++;if(s===1)on++}
@@ -4144,7 +4183,7 @@ function applySearch(){const q=$('q').value.trim().toLowerCase();
   o.w.style.display=any?'':'none';if(q&&any)o.body.hidden=false;else if(!q)o.body.hidden=!!COL[c]}}
 async function refresh(){
  const p=(await api('state')).split('\x1e');
- S.zone=(p[0]||'').trim()||'0';S.place=(p[1]||'').trim()||'0';S.vein=(p[2]||'').trim()||'0';S.fps=(p[7]||'').trim()||'0 0 0';S.fov=p[4]||'';S.chunk=p[5]||'';S.pre={};
+ S.zone=(p[0]||'').trim()||'0';S.place=(p[1]||'').trim()||'0';S.vein=(p[2]||'').trim()||'0';S.fps=(p[7]||'').trim()||'0 0 0';S.bp=(p[8]||'').trim();S.fov=p[4]||'';S.chunk=p[5]||'';S.pre={};
  for(const ln of (p[3]||'').trim().split('\n')){const c=ln.split('\t');if(c.length>=7)S.pre[c[0]]={on:c[2]=='1',ds:c[3],dv:c[4],off:c[5],hint:c[6]}}
  const fl=p[6]||'',rows=[];if(!fl.startsWith('пусто')&&fl.indexOf('\t')>=0)for(const ln of fl.trim().split('\n')){const c=ln.split('\t');if(c.length>=3)rows.push({n:c[0],st:c[1],c:c[2]})}
  const sig=JSON.stringify(rows.map(r=>r.n+r.st));S.fn=rows;if(sig!==FNSIG||!Object.keys(WINS).length){FNSIG=sig;build()}else paint()}
@@ -4755,6 +4794,25 @@ static Str route(const Str &path, const Params &q) {
         if (id < 0) return msg + "\n";
         return "включено: Multiple place " + tag + " (слот " + std::to_string(sl) + ", хук #" + std::to_string(id) + " на " + hx(g_slots[id].off) + ")\n";
     }
+    if (path == "bplace") {                                        // m=wall (v = толщина стены) | line (v = длина); on=0 выключить, on=2 статус "<режим> <v>"
+        int ex = -1; for (int i = 0; i < 16; i++) if (g_slots[i].used && (g_slots[i].mode == 10 || g_slots[i].mode == 11)) ex = i;
+        Str on = P(q, "on", "1");
+        if (on == "2") return ex < 0 ? Str("0 0\n") : (g_slots[ex].mode == 10 ? "w " : "l ") + std::to_string(g_slots[ex].val) + "\n";
+        if (on == "0") { if (ex >= 0) g_slots[ex].mode = 0; return "выключено\n"; }
+        int mode = P(q, "m") == "line" ? 11 : 10;
+        size_t val = decNum(q, "v", mode == 10 ? 1 : 4), sl = decNum(q, "s", 7);
+        sl = sl < 4 ? 4 : sl > 12 ? 12 : sl;
+        Str why; uintptr_t off = findGameModeSlot(im, (int)sl, why);
+        if (!off) return why;
+        if (ex >= 0) g_slots[ex].mode = 0;
+        const char *name = mode == 10 ? "за стеной" : "линия";
+        for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (off & ~(uintptr_t)1)) {   // хук на buildBlock уже есть (Multiple place): меняем режим
+            g_slots[i].val = val; g_slots[i].mode = mode; return Str("включено: ") + name + "\n";
+        }
+        Str msg; int id = hookInstall(im, off, mode, 0, val, msg, 0);
+        if (id < 0) return msg + "\n";
+        return Str("включено: ") + name + "\n";
+    }
     if (path == "vein") {                                          // Vein miner: on=1 включить (m=l Local / g Global, r радиус), on=0 выключить, on=2 статус; learn=0/1 запоминать тип дерева; clear=1 забыть; any=0/1 любой блок; a/ts/gr — свои адреса
         auto status = [&]() -> Str {
             std::lock_guard<std::mutex> lk(g_vein.m);
@@ -4826,7 +4884,7 @@ static Str route(const Str &path, const Params &q) {
         return "режим обновлён\n";
     }
 #else
-    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
+    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
         return "эта сборка без Dobby: хуки недоступны (поиск, xref, hex и патчи работают)\n";
 #endif
     return "неизвестный маршрут\n";
@@ -4866,7 +4924,7 @@ static void handle(int c) {
     Params q = parseQuery(qs);
     if (P(q, "t") != MGG_TOKEN) { reply(c, 403, "text/plain", "неверный токен: открой /?t=<токен>\n"); return; }
     if (path == "/api/state") {                                       // всё, что опрашивают обе панели, одним запросом (разделитель 0x1E)
-        Str o; const char *sec[][2] = {{"zone", "on=2"}, {"place", "on=2"}, {"vein", "on=2"}, {"prelist", ""}, {"csst", "s=fov"}, {"csst", "s=chunk"}, {"fnlist", ""}, {"fps", "on=2"}};
+        Str o; const char *sec[][2] = {{"zone", "on=2"}, {"place", "on=2"}, {"vein", "on=2"}, {"prelist", ""}, {"csst", "s=fov"}, {"csst", "s=chunk"}, {"fnlist", ""}, {"fps", "on=2"}, {"bplace", "on=2"}};
         for (auto &e : sec) { if (!o.empty()) o += '\x1e'; o += route(e[0], parseQuery(e[1])); }
         reply(c, 200, "text/plain", o); return;
     }
