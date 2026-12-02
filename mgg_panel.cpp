@@ -1064,42 +1064,72 @@ static void veinPost(void *orig, uintptr_t *a, uintptr_t blk) {
 // ---- scaffold / air place: раз в кадр из хука GameMode (mode 12) зовём постановку блока (mode 13 запоминает её аргументы)
 static bool wPlayerPos(const Img &im, float p[3]);
 static bool wPlayerRot(const Img &im, float r[2]);
-struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
+struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; std::atomic<int> fbN{0}, bridge{1}; int fbLeft = 0, fbPos[3] = {0,0,0}, fbFace = 1; float lp[3] = {0,0,0}; long long lpT = 0; bool lpOk = false; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
 static AirCfg g_air;
 static bool g_airOn() { return g_air.scaf.load() + g_air.airD.load() > 0; }
 static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static void airCall(uintptr_t gm, int bs, const int c[3], int face) {
+    Slot &B = g_slots[bs]; int q[3] = {c[0], c[1], c[2]};
+    uintptr_t ar[8] = {gm, (uintptr_t)q, (uintptr_t)face, B.last[3], B.last[4], B.last[5], B.last[6], B.last[7]};
+    for (int i = 0; i < 3; i++) if (g_air.snapOk[i]) ar[3 + i] = (uintptr_t)g_air.snap[i];
+    g_inArea = true;
+    ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))B.orig)(ar[0], ar[1], ar[2], ar[3], ar[4], ar[5], ar[6], ar[7]);
+    g_inArea = false;
+}
+static const int kOut[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
+// поставить блок в ячейку T: игра ставит только на грань существующего блока, поэтому пробуем соседей (снизу и 4 стороны); где опоры нет, вызов ничего не делает
+static void airFill(uintptr_t gm, int bs, const int T[3], const int pref[2]) {
+    int c[3] = {T[0], T[1] - 1, T[2]}; airCall(gm, bs, c, 1);
+    int ord[4][2] = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
+    if (pref[0] || pref[1]) { for (int k = 0; k < 4; k++) if (ord[k][0] == -pref[0] && ord[k][1] == -pref[1]) { int t0 = ord[0][0], t1 = ord[0][1]; ord[0][0] = ord[k][0]; ord[0][1] = ord[k][1]; ord[k][0] = t0; ord[k][1] = t1; break; } }
+    for (int k = 0; k < 4; k++) {
+        int d[3] = {ord[k][0], 0, ord[k][1]}; int f = 0;
+        for (int i = 0; i < 6; i++) if (kOut[i][0] == -d[0] && kOut[i][1] == -d[1] && kOut[i][2] == -d[2]) f = i;
+        int n[3] = {T[0] + d[0], T[1], T[2] + d[2]}; airCall(gm, bs, n, f);
+    }
+}
 static void airFrame(uintptr_t gm) {
     long long t = airNow();
+    if (t - g_air.last < 50) return;
+    int bs = g_air.bs.load(); bool sc = g_air.scaf.load(); int ad = g_air.airD.load(); int fn = g_air.fbN.load();
+    if ((!sc && !ad && !fn) || bs < 0 || !g_slots[bs].used || !g_air.have) return;
+    if (fn && g_air.fbLeft > 0) {                                // fast brick: продолжаем линию от последней твоей постановки в ту же сторону
+        g_air.last = t; g_air.fbLeft--;
+        for (int i = 0; i < 3; i++) g_air.fbPos[i] += kOut[g_air.fbFace][i];
+        airCall(gm, bs, g_air.fbPos, g_air.fbFace);
+        return;
+    }
+    if (!sc && !ad) return;
     if (t - g_air.last < 60) return;
-    int bs = g_air.bs.load(); bool sc = g_air.scaf.load(); int ad = g_air.airD.load();
-    if ((!sc && !ad) || bs < 0 || !g_slots[bs].used || !g_air.have) return;
     float p[3]; if (!wPlayerPos(g_air.im, p)) { if (ad) { g_air.airD = 0; g_air.info = "позиция игрока не привязана (Mem -> Мастер -> Позиция)\n"; } return; }
-    int T[3] = {0, 0, 0}; bool go = false;
-    float eye = g_air.eyeCm / 100.0f;
     if (ad) {                                                    // одна постановка по взгляду на ad блоков
         float r[2]; g_air.airD = 0;
         if (!wPlayerRot(g_air.im, r)) { g_air.info = "поворот не привязан (нужен p_rot)\n"; return; }
         float pitch = (g_air.ro ? r[1] : r[0]) * 0.0174533f, yaw = (g_air.ro ? r[0] : r[1]) * 0.0174533f;
         float dx = -__builtin_sinf(yaw) * __builtin_cosf(pitch), dy = -__builtin_sinf(pitch), dz = __builtin_cosf(yaw) * __builtin_cosf(pitch);
-        float ex = p[0], ey = p[1] - (g_air.eyeCm == 162 ? 0.0f : 0.0f) + (g_air.eyeCm == 0 ? 1.62f : 0.0f), ez = p[2];
-        T[0] = (int)__builtin_floorf(ex + dx * ad); T[1] = (int)__builtin_floorf(ey + dy * ad); T[2] = (int)__builtin_floorf(ez + dz * ad); go = true;
+        float ey = p[1] + (g_air.eyeCm == 0 ? 1.62f : 0.0f);
+        int T[3] = {(int)__builtin_floorf(p[0] + dx * ad), (int)__builtin_floorf(ey + dy * ad), (int)__builtin_floorf(p[2] + dz * ad)};
         char b[200]; snprintf(b, sizeof b, "air: игрок %.1f %.1f %.1f, поворот %.0f %.0f -> блок %d %d %d\n", p[0], p[1], p[2], r[0], r[1], T[0], T[1], T[2]); g_air.info = b;
-    } else {                                                     // scaffold: блок под ногами
-        float fr = p[1] - __builtin_floorf(p[1]);
-        bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1;   // 162 = авто: у ног дробная часть ~0, у глаз ~0.62
-        float fy = p[1] - (isEye ? 1.62f : 0.0f); (void)eye;
-        T[0] = (int)__builtin_floorf(p[0]); T[1] = (int)__builtin_floorf(fy + 0.001f) - 1 + g_air.yo; T[2] = (int)__builtin_floorf(p[2]); go = true;
-        char b[200]; snprintf(b, sizeof b, "scaffold: игрок %.2f %.2f %.2f (%s) -> блок %d %d %d\n", p[0], p[1], p[2], isEye ? "Y глаз" : "Y ноги", T[0], T[1], T[2]); g_air.info = b;
+        g_air.last = t; int none[2] = {0, 0}; airFill(gm, bs, T, none);
+        return;
     }
-    if (!go) return;
+    float fr = p[1] - __builtin_floorf(p[1]);
+    bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1;   // 162 = авто: у ног дробная часть ~0, у глаз ~0.62
+    float fy = p[1] - (isEye ? 1.62f : 0.0f);
+    int T[3] = {(int)__builtin_floorf(p[0]), (int)__builtin_floorf(fy + 0.001f) - 1 + g_air.yo, (int)__builtin_floorf(p[2])};
+    int dir[2] = {0, 0};                                         // направление движения по смещению позиции
+    if (g_air.lpOk && t - g_air.lpT < 400) {
+        float vx = p[0] - g_air.lp[0], vz = p[2] - g_air.lp[2];
+        if (__builtin_fabsf(vx) >= __builtin_fabsf(vz)) { if (__builtin_fabsf(vx) > 0.03f) dir[0] = vx > 0 ? 1 : -1; }
+        else if (__builtin_fabsf(vz) > 0.03f) dir[1] = vz > 0 ? 1 : -1;
+    }
+    g_air.lp[0] = p[0]; g_air.lp[1] = p[1]; g_air.lp[2] = p[2]; g_air.lpT = t; g_air.lpOk = true;
     g_air.last = t;
-    int q[3] = {T[0], T[1] + 1, T[2]};                          // клик по верху цели вниз: блок встаёт ровно в T
-    Slot &B = g_slots[bs];
-    uintptr_t ar[8] = {gm, (uintptr_t)q, 0, B.last[3], B.last[4], B.last[5], B.last[6], B.last[7]};
-    for (int i = 0; i < 3; i++) if (g_air.snapOk[i]) ar[3 + i] = (uintptr_t)g_air.snap[i];
-    g_inArea = true;
-    ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))B.orig)(ar[0], ar[1], ar[2], ar[3], ar[4], ar[5], ar[6], ar[7]);
-    g_inArea = false;
+    char b[220]; snprintf(b, sizeof b, "scaffold: игрок %.2f %.2f %.2f (%s) -> блок %d %d %d, ход %d %d\n", p[0], p[1], p[2], isEye ? "Y глаз" : "Y ноги", T[0], T[1], T[2], dir[0], dir[1]); g_air.info = b;
+    airFill(gm, bs, T, dir);                                     // блок под ногами
+    if (g_air.bridge.load() && (dir[0] || dir[1])) {             // авто-бридж: и на шаг вперёд, опора берётся от только что поставленного
+        int T2[3] = {T[0] + dir[0], T[1], T[2] + dir[1]}; airFill(gm, bs, T2, dir);
+    }
 }
 
 template <int N>
@@ -1138,6 +1168,8 @@ static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
     if (s.mode == 13 && !g_inArea) {                           // запоминаем аргументы настоящей постановки (указатели копируем: стек потом исчезнет)
         for (int i = 0; i < 3; i++) { g_air.snapOk[i] = a[3 + i] > 0x10000 && guarded(g_air.snap[i], (const void *)a[3 + i], 64); }
         g_air.have = true;
+        int fn = g_air.fbN.load(); int ff = (int)(a[2] & 0xFF);
+        if (fn > 0 && ff <= 5 && a[1] > 0x10000 && guarded(g_air.fbPos, (const void *)a[1], 12)) { g_air.fbFace = ff; g_air.fbLeft = fn; }   // fast brick: после твоей постановки догоняем цепочку
     }
     if (s.mode == 12 && !g_inArea) airFrame(a0);
     if (s.mode == 9) probeLog(s.arg, a, r);
@@ -3591,8 +3623,9 @@ input,select{padding:3px 5px;margin:1px 0}
 <button class=s onclick="call('wallres',{})">Результат</button></div>
 <div class=card><h3>Scaffold / Air place</h3>
 <div class="fn c" onclick="scGo()"><div class=nm>Scaffold<div class=sub>блок под ногами</div></div><div class=sw id=scsw></div></div>
-<div class=zr><b>Y</b><select id=sce><option value=162>глаза</option><option value=0>ноги</option></select><b>дист.</b><select id=scd><option>2</option><option selected>4</option><option>6</option><option>8</option></select></div>
-<button class=s onclick="call('scaf',{air:v('scd')})">Air place: поставить</button></div>
+<div class=zr><b>бридж</b><select id=scb><option value=1>вкл</option><option value=0>выкл</option></select><b>Y</b><select id=sce><option value=162>авто</option><option value=0>ноги</option></select><b>дист.</b><select id=scd><option>2</option><option selected>4</option><option>6</option><option>8</option></select></div>
+<button class=s onclick="call('scaf',{air:v('scd')})">Air place: поставить</button>
+<div class=zr><b>Fast brick</b><select id=fbn><option>2</option><option>4</option><option selected>6</option><option>8</option></select><button class=s onclick="call('scaf',{on:5,fb:v('fbn')})">Вкл</button><button class=s onclick="call('scaf',{on:5,fb:0})">Выкл</button></div></div>
 <div class=card><h3>Линия</h3>
 <div class="fn c" onclick="bpGo('line')"><div class=nm>Линия (мост)<div class=sub>продолжает постановку</div></div><div class=sw id=lnsw></div></div>
 <div class=zr><b>длина</b><select id=lnv><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></div></div>
@@ -4046,7 +4079,7 @@ async function plInit(){plUi(await api('place',{on:2}))}
 async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('plsl')});syncAll()}
 function plGo(){plSend(PL?0:1)}
 let SC=0;
-async function scGo(){await call('scaf',SC?{on:0}:{on:1,eye:v('sce')});SC=SC?0:1;document.getElementById('scsw').className='sw '+(SC?'on':'')}
+async function scGo(){await call('scaf',SC?{on:0}:{on:1,eye:v('sce'),br:v('scb')});SC=SC?0:1;document.getElementById('scsw').className='sw '+(SC?'on':'')}
 let BP='0';
 function bpUi(t){BP=t.trim().split(' ')[0];document.getElementById('wpsw').className='sw '+(BP=='w'?'on':'');document.getElementById('lnsw').className='sw '+(BP=='l'?'on':'')}
 async function bpGo(m){const was=BP==(m=='wall'?'w':'l');await call('bplace',was?{on:0}:{on:1,m:m,v:v(m=='wall'?'wpv':'lnv'),n:v('wpn'),s:v('plsl')});bpUi(await api('bplace',{on:2}));plInit()}
@@ -4200,7 +4233,9 @@ const MODS=[
 {c:'Мир',id:'wp',n:'Wall place',st:()=>(S.bp||'').startsWith('w')?1:0,sub:()=>'',
  tg:on=>call('bplace',on?{on:1,m:'wall',v:gv('wp','v'),n:gv('wp','n')}:{on:0}),live:1,set:[{id:'v',l:'отступ',t:'sel',o:[1,2,3,4,5,6,7,8],d:1},{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,5,6,7,8],d:1}]},
 {c:'Мир',id:'sf',n:'Scaffold',st:()=>(S.sc||'').startsWith('1')?1:0,sub:()=>'',
- tg:on=>call('scaf',on?{on:1,eye:gv('sf','e')}:{on:0}),live:0,set:[{id:'e',l:'Y',t:'sel',o:[['162','глаза'],['0','ноги']],d:'162'}]},
+ tg:on=>call('scaf',on?{on:1,eye:gv('sf','e'),br:gv('sf','b')}:{on:0}),live:0,set:[{id:'e',l:'Y',t:'sel',o:[['162','авто'],['0','ноги']],d:'162'},{id:'b',l:'бридж',t:'sel',o:[['1','вкл'],['0','выкл']],d:'1'}]},
+{c:'Мир',id:'fb',n:'Fast brick',st:()=>0,sub:()=>'',
+ tg:on=>call('scaf',{on:5,fb:on?gv('fb','n'):0}),live:0,set:[{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,6,8],d:4}]},
 {c:'Мир',id:'ap',n:'Air place',k:'set',set:[{id:'d',l:'дист.',t:'sel',o:[2,3,4,6,8],d:4},{t:'btns',b:[['Поставить',()=>call('scaf',{air:gv('ap','d')})]]}]},
 {c:'Мир',id:'ln',n:'Линия (мост)',st:()=>(S.bp||'').startsWith('l')?1:0,sub:()=>'',
  tg:on=>call('bplace',on?{on:1,m:'line',v:gv('ln','v')}:{on:0}),live:1,set:[{id:'v',l:'длина',t:'sel',o:[2,3,4,6,8],d:4}]},
@@ -4927,11 +4962,25 @@ static Str route(const Str &path, const Params &q) {
         if (!P(q, "air").empty()) { g_air.airD = (int)std::min<size_t>(decNum(q, "air", 4), 12); g_air.info.clear(); for (int w = 0; w < 30 && g_air.airD.load(); w++) usleep(20000); return g_air.info.empty() ? "не сработало: нужна хоть одна обычная постановка блока после включения Scaffold\n" : g_air.info; }
         Str on = P(q, "on", "2");
         if (on == "2") return Str(g_air.scaf.load() ? "1" : "0") + "\n";
+        if (on == "5") {                                           // fast brick: fb=N блоков цепочки после твоей постановки (0 выкл); br=1/0 авто-бридж
+            g_air.fbN = (int)std::min<size_t>(decNum(q, "fb", 0), 8); if (!P(q, "br").empty()) g_air.bridge = P(q, "br") == "1" ? 1 : 0;
+            if (g_air.fbN.load() == 0) return "Fast brick выключен\n";
+            size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7); g_air.im = im; g_air.have = false;
+            Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
+            uintptr_t bo = findGameModeSlot(im, (int)bs, why); if (!bo) return why;
+            auto setup = [&](uintptr_t off, int mode) -> int {
+                for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (off & ~(uintptr_t)1)) { g_slots[i].mode = mode; return i; }
+                Str m; return hookInstall(im, off, mode, 0, 0, m, 0);
+            };
+            int bi = setup(bo, 13); if (bi < 0) return "не встал хук постановки\n";
+            int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
+            g_air.bs = bi; return "Fast brick включён: поставь блок и держи, цепочка дойдёт сама\n";
+        }
         if (on == "3") return g_air.info.empty() ? "пока нет данных\n" : g_air.info;
         if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
         if (on == "0") { g_air.scaf = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
         size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
-        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
+        g_air.im = im; if (!P(q, "br").empty()) g_air.bridge = P(q, "br") == "1" ? 1 : 0; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
         Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
         uintptr_t bo = findGameModeSlot(im, (int)bs, why); if (!bo) return why;
         auto setup = [&](uintptr_t off, int mode) -> int {
