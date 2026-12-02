@@ -1061,6 +1061,43 @@ static void veinPost(void *orig, uintptr_t *a, uintptr_t blk) {
     { std::lock_guard<std::mutex> lk(g_vein.m); g_vein.broken += (uint32_t)v.size(); }
 }
 
+// ---- scaffold / air place: раз в кадр из хука GameMode (mode 12) зовём постановку блока (mode 13 запоминает её аргументы)
+static bool wPlayerPos(const Img &im, float p[3]);
+static bool wPlayerRot(const Img &im, float r[2]);
+struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
+static AirCfg g_air;
+static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static void airFrame(uintptr_t gm) {
+    long long t = airNow();
+    if (t - g_air.last < 60) return;
+    int bs = g_air.bs.load(); bool sc = g_air.scaf.load(); int ad = g_air.airD.load();
+    if ((!sc && !ad) || bs < 0 || !g_slots[bs].used || !g_air.have) return;
+    float p[3]; if (!wPlayerPos(g_air.im, p)) { if (ad) { g_air.airD = 0; g_air.info = "позиция игрока не привязана (Mem -> Мастер -> Позиция)\n"; } return; }
+    int T[3] = {0, 0, 0}; bool go = false;
+    float eye = g_air.eyeCm / 100.0f;
+    if (ad) {                                                    // одна постановка по взгляду на ad блоков
+        float r[2]; g_air.airD = 0;
+        if (!wPlayerRot(g_air.im, r)) { g_air.info = "поворот не привязан (нужен p_rot)\n"; return; }
+        float pitch = (g_air.ro ? r[1] : r[0]) * 0.0174533f, yaw = (g_air.ro ? r[0] : r[1]) * 0.0174533f;
+        float dx = -__builtin_sinf(yaw) * __builtin_cosf(pitch), dy = -__builtin_sinf(pitch), dz = __builtin_cosf(yaw) * __builtin_cosf(pitch);
+        float ex = p[0], ey = p[1] - (g_air.eyeCm == 162 ? 0.0f : 0.0f) + (g_air.eyeCm == 0 ? 1.62f : 0.0f), ez = p[2];
+        T[0] = (int)__builtin_floorf(ex + dx * ad); T[1] = (int)__builtin_floorf(ey + dy * ad); T[2] = (int)__builtin_floorf(ez + dz * ad); go = true;
+        char b[200]; snprintf(b, sizeof b, "air: игрок %.1f %.1f %.1f, поворот %.0f %.0f -> блок %d %d %d\n", p[0], p[1], p[2], r[0], r[1], T[0], T[1], T[2]); g_air.info = b;
+    } else {                                                     // scaffold: блок под ногами
+        float fy = p[1] - eye;
+        T[0] = (int)__builtin_floorf(p[0]); T[1] = (int)__builtin_floorf(fy - 0.01f); T[2] = (int)__builtin_floorf(p[2]); go = true;
+    }
+    if (!go) return;
+    g_air.last = t;
+    int q[3] = {T[0], T[1] + 1, T[2]};                          // клик по верху цели вниз: блок встаёт ровно в T
+    Slot &B = g_slots[bs];
+    uintptr_t ar[8] = {gm, (uintptr_t)q, 0, B.last[3], B.last[4], B.last[5], B.last[6], B.last[7]};
+    for (int i = 0; i < 3; i++) if (g_air.snapOk[i]) ar[3 + i] = (uintptr_t)g_air.snap[i];
+    g_inArea = true;
+    ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))B.orig)(ar[0], ar[1], ar[2], ar[3], ar[4], ar[5], ar[6], ar[7]);
+    g_inArea = false;
+}
+
 template <int N>
 static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
     Slot &s = g_slots[N];
@@ -1094,6 +1131,11 @@ static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
         }
         g_inArea = false;
     }
+    if (s.mode == 13 && !g_inArea) {                           // запоминаем аргументы настоящей постановки (указатели копируем: стек потом исчезнет)
+        for (int i = 0; i < 3; i++) { g_air.snapOk[i] = a[3 + i] > 0x10000 && guarded(g_air.snap[i], (const void *)a[3 + i], 64); }
+        g_air.have = true;
+    }
+    if (s.mode == 12 && !g_inArea) airFrame(a0);
     if (s.mode == 9) probeLog(s.arg, a, r);
     if (s.mode == 7 && vblk && (r & 0xFF)) veinPost(s.orig, a, vblk);
     if (s.mode == 11 && !g_inArea && (r & 0xFF) && a[1] > 0x10000 && (a[2] & 0xFF) <= 5) {   // линия: продолжаем постановку наружу от грани
@@ -2291,6 +2333,12 @@ static bool wPlayerPos(const Img &im, float p[3]) {
     CsSlot *s = csSlot("p_pos"); uintptr_t a = 0;
     if (!s || csState(*s, im, a) != 1) return false;
     return guarded(p, (const void *)a, 12);
+}
+static bool wPlayerRot(const Img &im, float r[2]) {
+    std::lock_guard<std::mutex> lk(g_cm);
+    CsSlot *s = csSlot("p_rot"); uintptr_t a = 0;
+    if (!s || csState(*s, im, a) != 1) return false;
+    return guarded(r, (const void *)a, 8);
 }
 
 static double g_wpx = 0, g_wpy = 0, g_wpz = 0; static long long g_wpt = 0; static bool g_wph = false;
@@ -3504,9 +3552,10 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class="fn c" onclick="bpGo('wall')"><div class=nm>Wall place<div class=sub>ставит за стеной</div></div><div class=sw id=wpsw></div></div>
 <div class=zr><b>отступ</b><select id=wpv><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select><b>блоков</b><select id=wpn><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></div>
 <button class=s onclick="call('wallres',{})">Результат</button></div>
-<div class=card><h3>Scaffold: проверка тика</h3>
-<div class=zr><b>слот</b><select id=tks><option>8</option><option>9</option><option selected>10</option><option>12</option><option>13</option><option>14</option></select></div>
-<button class=s onclick="call('tick',{s:v('tks')})">Проверить тик</button></div>
+<div class=card><h3>Scaffold / Air place</h3>
+<div class="fn c" onclick="scGo()"><div class=nm>Scaffold<div class=sub>блок под ногами</div></div><div class=sw id=scsw></div></div>
+<div class=zr><b>Y</b><select id=sce><option value=162>глаза</option><option value=0>ноги</option></select><b>дист.</b><select id=scd><option>2</option><option selected>4</option><option>6</option><option>8</option></select></div>
+<button class=s onclick="call('scaf',{air:v('scd')})">Air place: поставить</button></div>
 <div class=card><h3>Линия</h3>
 <div class="fn c" onclick="bpGo('line')"><div class=nm>Линия (мост)<div class=sub>продолжает постановку</div></div><div class=sw id=lnsw></div></div>
 <div class=zr><b>длина</b><select id=lnv><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></div></div>
@@ -3956,6 +4005,8 @@ let PL=0;
 async function plInit(){plUi(await api('place',{on:2}))}
 async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('plsl')});syncAll()}
 function plGo(){plSend(PL?0:1)}
+let SC=0;
+async function scGo(){await call('scaf',SC?{on:0}:{on:1,eye:v('sce')});SC=SC?0:1;document.getElementById('scsw').className='sw '+(SC?'on':'')}
 let BP='0';
 function bpUi(t){BP=t.trim().split(' ')[0];document.getElementById('wpsw').className='sw '+(BP=='w'?'on':'');document.getElementById('lnsw').className='sw '+(BP=='l'?'on':'')}
 async function bpGo(m){const was=BP==(m=='wall'?'w':'l');await call('bplace',was?{on:0}:{on:1,m:m,v:v(m=='wall'?'wpv':'lnv'),n:v('wpn'),s:v('plsl')});bpUi(await api('bplace',{on:2}));plInit()}
@@ -4108,6 +4159,9 @@ const MODS=[
  {t:'btns',b:[['Записать добычу',()=>call('vein',{probe:1})],['Показать запись',()=>call('vein',{probe:2})]]}]},
 {c:'Мир',id:'wp',n:'Wall place',st:()=>(S.bp||'').startsWith('w')?1:0,sub:()=>'',
  tg:on=>call('bplace',on?{on:1,m:'wall',v:gv('wp','v'),n:gv('wp','n')}:{on:0}),live:1,set:[{id:'v',l:'отступ',t:'sel',o:[1,2,3,4,5,6,7,8],d:1},{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,5,6,7,8],d:1}]},
+{c:'Мир',id:'sf',n:'Scaffold',st:()=>(S.sc||'').startsWith('1')?1:0,sub:()=>'',
+ tg:on=>call('scaf',on?{on:1,eye:gv('sf','e')}:{on:0}),live:0,set:[{id:'e',l:'Y',t:'sel',o:[['162','глаза'],['0','ноги']],d:'162'}]},
+{c:'Мир',id:'ap',n:'Air place',k:'set',set:[{id:'d',l:'дист.',t:'sel',o:[2,3,4,6,8],d:4},{t:'btns',b:[['Поставить',()=>call('scaf',{air:gv('ap','d')})]]}]},
 {c:'Мир',id:'ln',n:'Линия (мост)',st:()=>(S.bp||'').startsWith('l')?1:0,sub:()=>'',
  tg:on=>call('bplace',on?{on:1,m:'line',v:gv('ln','v')}:{on:0}),live:1,set:[{id:'v',l:'длина',t:'sel',o:[2,3,4,6,8],d:4}]},
 preMod('Мир','timefreeze','Заморозка времени','0'),
@@ -4198,7 +4252,7 @@ function applySearch(){const q=$('q').value.trim().toLowerCase();
   o.w.style.display=any?'':'none';if(q&&any)o.body.hidden=false;else if(!q)o.body.hidden=!!COL[c]}}
 async function refresh(){
  const p=(await api('state')).split('\x1e');
- S.zone=(p[0]||'').trim()||'0';S.place=(p[1]||'').trim()||'0';S.vein=(p[2]||'').trim()||'0';S.fps=(p[7]||'').trim()||'0 0 0';S.bp=(p[8]||'').trim();S.fov=p[4]||'';S.chunk=p[5]||'';S.pre={};
+ S.zone=(p[0]||'').trim()||'0';S.place=(p[1]||'').trim()||'0';S.vein=(p[2]||'').trim()||'0';S.fps=(p[7]||'').trim()||'0 0 0';S.bp=(p[8]||'').trim();S.sc=(p[9]||'').trim();S.fov=p[4]||'';S.chunk=p[5]||'';S.pre={};
  for(const ln of (p[3]||'').trim().split('\n')){const c=ln.split('\t');if(c.length>=7)S.pre[c[0]]={on:c[2]=='1',ds:c[3],dv:c[4],off:c[5],hint:c[6]}}
  const fl=p[6]||'',rows=[];if(!fl.startsWith('пусто')&&fl.indexOf('\t')>=0)for(const ln of fl.trim().split('\n')){const c=ln.split('\t');if(c.length>=3)rows.push({n:c[0],st:c[1],c:c[2]})}
  const sig=JSON.stringify(rows.map(r=>r.n+r.st));S.fn=rows;if(sig!==FNSIG||!Object.keys(WINS).length){FNSIG=sig;build()}else paint()}
@@ -4829,6 +4883,24 @@ static Str route(const Str &path, const Params &q) {
         if (id < 0) return msg + "\n";
         return Str("включено: ") + name + "\n";
     }
+    if (path == "scaf") {                                          // on=1/0/2 scaffold; air=D одна постановка по взгляду; fs слот кадра (9), bs слот постановки (7), eye 162|0, ro 0|1
+        if (!P(q, "air").empty()) { g_air.airD = (int)std::min<size_t>(decNum(q, "air", 4), 12); g_air.info.clear(); for (int w = 0; w < 30 && g_air.airD.load(); w++) usleep(20000); return g_air.info.empty() ? "не сработало: нужна хоть одна обычная постановка блока после включения Scaffold\n" : g_air.info; }
+        Str on = P(q, "on", "2");
+        if (on == "2") return Str(g_air.scaf.load() ? "1" : "0") + "\n";
+        if (on == "0") { g_air.scaf = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
+        size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
+        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); g_air.have = false;
+        Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
+        uintptr_t bo = findGameModeSlot(im, (int)bs, why); if (!bo) return why;
+        auto setup = [&](uintptr_t off, int mode) -> int {
+            for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (off & ~(uintptr_t)1)) { g_slots[i].mode = mode; return i; }
+            Str m; return hookInstall(im, off, mode, 0, 0, m, 0);
+        };
+        int bi = setup(bo, 13); if (bi < 0) return "не встал хук постановки\n";
+        int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
+        g_air.bs = bi; g_air.scaf = 1;
+        return "включено: Scaffold. Поставь один блок руками, чтобы игра отдала параметры, дальше ставит сам.\n";
+    }
     if (path == "wallres") return "последняя постановка: удачных " + std::to_string(g_wallOk.load()) + " из " + std::to_string(g_wallTry.load()) + "\n";
     if (path == "tick") {                                          // ищем функцию тика: вешаем лог на слот vtable GameMode и считаем вызовы в секунду (норма тика 20)
         size_t sl = decNum(q, "s", 10); sl = sl < 4 ? 4 : sl > 20 ? 20 : sl;
@@ -4917,7 +4989,7 @@ static Str route(const Str &path, const Params &q) {
         return "режим обновлён\n";
     }
 #else
-    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
+    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
         return "эта сборка без Dobby: хуки недоступны (поиск, xref, hex и патчи работают)\n";
 #endif
     return "неизвестный маршрут\n";
@@ -4957,7 +5029,7 @@ static void handle(int c) {
     Params q = parseQuery(qs);
     if (P(q, "t") != MGG_TOKEN) { reply(c, 403, "text/plain", "неверный токен: открой /?t=<токен>\n"); return; }
     if (path == "/api/state") {                                       // всё, что опрашивают обе панели, одним запросом (разделитель 0x1E)
-        Str o; const char *sec[][2] = {{"zone", "on=2"}, {"place", "on=2"}, {"vein", "on=2"}, {"prelist", ""}, {"csst", "s=fov"}, {"csst", "s=chunk"}, {"fnlist", ""}, {"fps", "on=2"}, {"bplace", "on=2"}};
+        Str o; const char *sec[][2] = {{"zone", "on=2"}, {"place", "on=2"}, {"vein", "on=2"}, {"prelist", ""}, {"csst", "s=fov"}, {"csst", "s=chunk"}, {"fnlist", ""}, {"fps", "on=2"}, {"bplace", "on=2"}, {"scaf", "on=2"}};
         for (auto &e : sec) { if (!o.empty()) o += '\x1e'; o += route(e[0], parseQuery(e[1])); }
         reply(c, 200, "text/plain", o); return;
     }
