@@ -1064,7 +1064,7 @@ static void veinPost(void *orig, uintptr_t *a, uintptr_t blk) {
 // ---- scaffold / air place: раз в кадр из хука GameMode (mode 12) зовём постановку блока (mode 13 запоминает её аргументы)
 static bool wPlayerPos(const Img &im, float p[3]);
 static bool wPlayerRot(const Img &im, float r[2]);
-struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 1; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
+struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
 static AirCfg g_air;
 static bool g_airOn() { return g_air.scaf.load() + g_air.airD.load() > 0; }
 static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
@@ -1088,7 +1088,7 @@ static void airFrame(uintptr_t gm) {
         float fr = p[1] - __builtin_floorf(p[1]);
         bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1;   // 162 = авто: у ног дробная часть ~0, у глаз ~0.62
         float fy = p[1] - (isEye ? 1.62f : 0.0f); (void)eye;
-        T[0] = (int)__builtin_floorf(p[0]); T[1] = (int)__builtin_floorf(fy - 0.01f) + g_air.yo; T[2] = (int)__builtin_floorf(p[2]); go = true;
+        T[0] = (int)__builtin_floorf(p[0]); T[1] = (int)__builtin_floorf(fy + 0.001f) - 1 + g_air.yo; T[2] = (int)__builtin_floorf(p[2]); go = true;
         char b[200]; snprintf(b, sizeof b, "scaffold: игрок %.2f %.2f %.2f (%s) -> блок %d %d %d\n", p[0], p[1], p[2], isEye ? "Y глаз" : "Y ноги", T[0], T[1], T[2]); g_air.info = b;
     }
     if (!go) return;
@@ -3638,6 +3638,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class=row><input id=zx placeholder="значение (X)" inputmode=decimal><input id=zy placeholder="Y" inputmode=decimal style="display:none"><input id=zz placeholder="Z" inputmode=decimal style="display:none"></div>
 <div class=grid2><button onclick="zFirst()">1. Искать</button><button class=s onclick="zNext()">2. Сузить</button></div>
 <div class=row><input id=zn value=1 inputmode=numeric placeholder="№ в списке"><button class=g onclick="zBind()"><svg class=ic><use href="#i-link"/></svg>Привязать</button></div>
+<div class=row><button class=s onclick="zFind()">Найти заново (новый мир / перезапуск)</button></div>
 <pre id=zs style="white-space:pre-wrap;font:11px/1.35 ui-monospace,monospace;margin:6px 0 0"></pre></div></details>
 <div class=card><h3><svg class=ic><use href="#i-search"/></svg>Поиск значения</h3>
 <input id=mv placeholder="значение (например 13)" inputmode=decimal>
@@ -3970,6 +3971,7 @@ async function zList(){document.getElementById('zs').textContent=(await api('mli
 async function zFirst(){const k=v('zf');document.getElementById('zs').textContent='ищу…';
 if(k=='pos'){await api('hscanf',{v:v('zx'),tol:0.02,all:0});await api('hrel',{off:8,v:v('zz'),tol:0.02})}else await api('hscanf',{v:v('zx'),tol:0.01,all:0});zList()}
 async function zNext(){const k=v('zf');if(k=='pos'){await api('hnextf',{v:v('zx'),tol:0.02});await api('hrel',{off:8,v:v('zz'),tol:0.02})}else await api('hnextf',{v:v('zx'),tol:0.01});zList()}
+async function zFind(){const k=v('zf');document.getElementById('zs').textContent='ищу в куче…';document.getElementById('zs').textContent=(await api('csfind',{s:ZK[k][0]})).trim()}
 async function zBind(){const k=v('zf');const l=(await api('mlist',{n:60})).split('\n').filter(x=>x.startsWith('0x'));const a=(l[(+v('zn')||1)-1]||'').split(/\s/)[0];
 if(!a){document.getElementById('zs').textContent='нет такого номера в списке';return}await call('csbind',{s:ZK[k][0],a:a});zList()}
 const OF={gen:0,n:0,busy:false,t:'f'};
@@ -4929,7 +4931,7 @@ static Str route(const Str &path, const Params &q) {
         if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
         if (on == "0") { g_air.scaf = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
         size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
-        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "1"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
+        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
         Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
         uintptr_t bo = findGameModeSlot(im, (int)bs, why); if (!bo) return why;
         auto setup = [&](uintptr_t off, int mode) -> int {
