@@ -1064,7 +1064,7 @@ static void veinPost(void *orig, uintptr_t *a, uintptr_t blk) {
 // ---- scaffold / air place: раз в кадр из хука GameMode (mode 12) зовём постановку блока (mode 13 запоминает её аргументы)
 static bool wPlayerPos(const Img &im, float p[3]);
 static bool wPlayerRot(const Img &im, float r[2]);
-struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
+struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 1; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
 static AirCfg g_air;
 static bool g_airOn() { return g_air.scaf.load() + g_air.airD.load() > 0; }
 static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
@@ -4929,7 +4929,7 @@ static Str route(const Str &path, const Params &q) {
         if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
         if (on == "0") { g_air.scaf = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
         size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
-        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
+        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "1"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
         Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
         uintptr_t bo = findGameModeSlot(im, (int)bs, why); if (!bo) return why;
         auto setup = [&](uintptr_t off, int mode) -> int {
