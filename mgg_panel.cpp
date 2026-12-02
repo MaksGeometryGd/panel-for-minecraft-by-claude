@@ -1064,8 +1064,9 @@ static void veinPost(void *orig, uintptr_t *a, uintptr_t blk) {
 // ---- scaffold / air place: раз в кадр из хука GameMode (mode 12) зовём постановку блока (mode 13 запоминает её аргументы)
 static bool wPlayerPos(const Img &im, float p[3]);
 static bool wPlayerRot(const Img &im, float r[2]);
-struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
+struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
 static AirCfg g_air;
+static bool g_airOn() { return g_air.scaf.load() + g_air.airD.load() > 0; }
 static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
 static void airFrame(uintptr_t gm) {
     long long t = airNow();
@@ -1084,8 +1085,11 @@ static void airFrame(uintptr_t gm) {
         T[0] = (int)__builtin_floorf(ex + dx * ad); T[1] = (int)__builtin_floorf(ey + dy * ad); T[2] = (int)__builtin_floorf(ez + dz * ad); go = true;
         char b[200]; snprintf(b, sizeof b, "air: игрок %.1f %.1f %.1f, поворот %.0f %.0f -> блок %d %d %d\n", p[0], p[1], p[2], r[0], r[1], T[0], T[1], T[2]); g_air.info = b;
     } else {                                                     // scaffold: блок под ногами
-        float fy = p[1] - eye;
-        T[0] = (int)__builtin_floorf(p[0]); T[1] = (int)__builtin_floorf(fy - 0.01f); T[2] = (int)__builtin_floorf(p[2]); go = true;
+        float fr = p[1] - __builtin_floorf(p[1]);
+        bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1;   // 162 = авто: у ног дробная часть ~0, у глаз ~0.62
+        float fy = p[1] - (isEye ? 1.62f : 0.0f); (void)eye;
+        T[0] = (int)__builtin_floorf(p[0]); T[1] = (int)__builtin_floorf(fy - 0.01f) + g_air.yo; T[2] = (int)__builtin_floorf(p[2]); go = true;
+        char b[200]; snprintf(b, sizeof b, "scaffold: игрок %.2f %.2f %.2f (%s) -> блок %d %d %d\n", p[0], p[1], p[2], isEye ? "Y глаз" : "Y ноги", T[0], T[1], T[2]); g_air.info = b;
     }
     if (!go) return;
     g_air.last = t;
@@ -2048,7 +2052,25 @@ static bool csScore(const CsSig &sg, uintptr_t base, uintptr_t a, double &all, d
     }
     all = t1 ? (double)o1 / t1 : 0; anc = t2 ? (double)o2 / t2 : 0; return true;
 }
+static bool csVol(const CsSlot &s) { return s.name[0] == 'p' && s.name[1] == '_'; }   // позиция/поворот/hp: соседние слова меняются на ходу
+static bool csOkVol(const CsSlot &s, const CsSig &sg, uintptr_t base, uintptr_t a) {
+    int n = (int)sg.w.size(); if (!n) return false;
+    std::vector<uint32_t> raw(n);
+    if (!guarded(raw.data(), (const void *)(a - sg.tgt * 4), n * 4)) return false;
+    int t2 = 0, o2 = 0, t1 = 0, o1 = 0;
+    for (int i = 0; i < n; i++) {
+        const CsWord &c = sg.w[i]; if (!c.k) continue;
+        bool ok = c.k == 1 ? raw[i] == c.v : raw[i] == (uint32_t)(base + c.v);
+        t1++; if (ok) o1++;
+        if (c.k == 2) { t2++; if (ok) o2++; }
+    }
+    bool ok; unsigned long long v = memVal(a, 4, ok);
+    if (!ok || !csValOk(s, (uint32_t)v)) return false;
+    if (t2 >= 2) return o2 * 10 >= t2 * 6;
+    return t1 && o1 * 4 >= t1;
+}
 static bool csOk(const CsSlot &s, const CsSig &sg, uintptr_t base, uintptr_t a, double lo) {
+    if (csVol(s)) return csOkVol(s, sg, base, a);
     double x, y; if (!csScore(sg, base, a, x, y)) return false;
     bool ok; unsigned long long v = memVal(a, 4, ok);
     return ok && x >= lo && y >= lo - 0.1 && csValOk(s, (uint32_t)v);
@@ -2078,7 +2100,8 @@ static Str csFind(const CsSlot &s, const CsSig &sg, uintptr_t base, uintptr_t &f
         for (uintptr_t h : hits) {
             uintptr_t t = h + (uintptr_t)(sg.tgt - ix) * 4; double x, y; if (!csScore(sg, base, t, x, y)) continue;
             bool ok; unsigned long long v = memVal(t, 4, ok);
-            if (!ok || !csValOk(s, (uint32_t)v) || x < 0.8 || y < 0.7) continue;
+            if (csVol(s)) { if (!csOkVol(s, sg, base, t)) continue; x = 1.0; }
+            else if (!ok || !csValOk(s, (uint32_t)v) || x < 0.8 || y < 0.7) continue;
             if (x > best + 1e-9) { best = x; bestA = t; ties = 1; } else if (x > best - 1e-9 && t != bestA) ties++;
         }
         if (bestA && ties == 1) { found = bestA; return ""; }
@@ -2125,6 +2148,20 @@ static void csThread() {
     for (;;) {
         usleep(60000);
         std::lock_guard<std::mutex> lk(g_cm);
+#ifdef MGG_HAS_DOBBY
+        {   // позиция/поворот: если адрес устарел (смена мира), ищем заново раз в 3 с, без блокировки на время поиска
+            static long long lastTry = 0; long long nowt = (long long)time(nullptr);
+            if (nowt - lastTry >= 3 && g_airOn()) {
+                for (CsSlot &s : g_cslot) {
+                    if (!csVol(s) || !csHas(s) || s.sg.w.empty() || (s.a && csOkVol(s, s.sg, s.base, s.a))) continue;
+                    lastTry = nowt; CsSig sg = s.sg; CsSlot cp = s; uintptr_t base = g_air.im.base, fa = 0;
+                    g_cm.unlock(); Str r = csFind(cp, sg, base, fa); g_cm.lock(); (void)r;
+                    if (fa) { s.a = fa; s.base = base; s.msg = "адрес найден заново"; }
+                    break;
+                }
+            }
+        }
+#endif
         for (CsSlot &s : g_cslot) {
             if (!s.freeze || !s.a) continue;
             if (!csOk(s, s.sg, s.base, s.a, 0.6)) { s.freeze = false; s.msg = "заморозка снята: данные по адресу изменились (выход из мира или перезапуск игры)"; continue; }
@@ -3596,7 +3633,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <small id=omsg>Текущее значение из игры.</small><div id=ores></div>
 </div>
 <details class=card id=wz><summary><svg class=ic><use href="#i-search"/></svg>Мастер: найти HP / позицию / броню / голод<svg class=ic><use href="#i-plus"/></svg></summary><div style="padding:0 9px 9px">
-<select id=zf onchange="zSet()"><option value=hp>Здоровье</option><option value=pos>Позиция</option><option value=armor>Броня</option><option value=food>Голод</option></select>
+<select id=zf onchange="zSet()"><option value=hp>Здоровье</option><option value=pos>Позиция</option><option value=armor>Броня</option><option value=food>Голод</option><option value=rot>Камера (поворот)</option></select>
 <small id=zh></small>
 <div class=row><input id=zx placeholder="значение (X)" inputmode=decimal><input id=zy placeholder="Y" inputmode=decimal style="display:none"><input id=zz placeholder="Z" inputmode=decimal style="display:none"></div>
 <div class=grid2><button onclick="zFirst()">1. Искать</button><button class=s onclick="zNext()">2. Сузить</button></div>
@@ -3926,6 +3963,7 @@ hRows(t,(r,c)=>{hTx(r,c[0],'var(--cp)');hBtn(r,'в конфиг',async()=>{out.t
 const ZK={hp:['p_hp','Введи текущее HP как в игре (например 20) → «Искать». Получи урон или вылечись, введи новое → «Сузить». Повторяй, пока адресов 1–3.'],
 pos:['p_pos','В настройках мира включи «Показывать координаты». Введи X, Y, Z с экрана → «Искать» (поиск по X и Z). Пройди несколько шагов, введи новые → «Сузить».'],
 armor:['p_armor','Введи число очков брони (например 5) → «Искать». Надень или сними часть брони, введи новое → «Сузить».'],
+rot:['p_rot','Это «слот камеры». Смотри строго вниз → введи 90 → «Искать». Смотри строго вверх → введи -90 → «Сузить». Смотри на горизонт → введи 0 → «Сузить». Адресов станет 1–3: привяжи первый.'],
 food:['p_food','Введи текущий голод (например 20) → «Искать». Проголодайся или поешь, введи новое → «Сузить».']};
 function zSet(){const k=v('zf');document.getElementById('zh').textContent=ZK[k][1];document.getElementById('zy').style.display=document.getElementById('zz').style.display=k=='pos'?'':'none'}
 async function zList(){document.getElementById('zs').textContent=(await api('mlist',{n:8})).trim()}
@@ -4887,9 +4925,11 @@ static Str route(const Str &path, const Params &q) {
         if (!P(q, "air").empty()) { g_air.airD = (int)std::min<size_t>(decNum(q, "air", 4), 12); g_air.info.clear(); for (int w = 0; w < 30 && g_air.airD.load(); w++) usleep(20000); return g_air.info.empty() ? "не сработало: нужна хоть одна обычная постановка блока после включения Scaffold\n" : g_air.info; }
         Str on = P(q, "on", "2");
         if (on == "2") return Str(g_air.scaf.load() ? "1" : "0") + "\n";
+        if (on == "3") return g_air.info.empty() ? "пока нет данных\n" : g_air.info;
+        if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
         if (on == "0") { g_air.scaf = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
         size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
-        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); g_air.have = false;
+        g_air.im = im; g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
         Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
         uintptr_t bo = findGameModeSlot(im, (int)bs, why); if (!bo) return why;
         auto setup = [&](uintptr_t off, int mode) -> int {
