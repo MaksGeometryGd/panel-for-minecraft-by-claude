@@ -3684,6 +3684,8 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class=zr><b>Nuker</b><select id=dnk><option>1</option><option selected>2</option><option>3</option><option>4</option></select><button class=s onclick="call('scaf',{on:6,nk:v('dnk')})">Вкл</button><button class=s onclick="call('scaf',{on:6,nk:0})">Выкл</button></div>
 <div class=zr><b>Тоннель</b><select id=dtn><option>2</option><option selected>4</option><option>6</option><option>8</option></select><button class=s onclick="call('scaf',{on:6,tn:v('dtn')})">Вкл</button><button class=s onclick="call('scaf',{on:6,tn:0})">Выкл</button></div>
 <div class=zr><b>Копать вниз</b><button class=s onclick="call('scaf',{on:6,dd:1})">Вкл</button><button class=s onclick="call('scaf',{on:6,dd:0})">Выкл</button></div></div>
+<div class=card><h3>Слоты GameMode</h3>
+<div class=zr><button class=s onclick="call('gmscan',{a:2,b:14})">Старт</button><button class=s onclick="call('gmres',{})">Результат</button></div></div>
 <div class=card><h3>Линия</h3>
 <div class="fn c" onclick="bpGo('line')"><div class=nm>Линия (мост)<div class=sub>продолжает постановку</div></div><div class=sw id=lnsw></div></div>
 <div class=zr><b>длина</b><select id=lnv><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></div></div>
@@ -5070,6 +5072,29 @@ static Str route(const Str &path, const Params &q) {
         g_air.bs = bi; g_air.scaf = 1;
         return "включено: Scaffold. Поставь один блок руками, чтобы игра отдала параметры, дальше ставит сам.\n";
     }
+    if (path == "gmscan" || path == "gmres") {                     // обзор слотов GameMode: gmscan вешает счётчики на слоты a..b, gmres печатает вызовы за время с прошлого раза и сбрасывает
+        static std::vector<std::pair<int, int>> sc;               // слот -> номер хука
+        if (path == "gmscan") {
+            int a = (int)decNum(q, "a", 2), b = (int)decNum(q, "b", 14); a = a < 0 ? 0 : a; b = b > 24 ? 24 : b; sc.clear(); Str bad;
+            for (int sl = a; sl <= b; sl++) {
+                Str why; uintptr_t off = findGameModeSlot(im, sl, why); if (!off) { bad += " " + std::to_string(sl); continue; }
+                int id = -1;
+                for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (off & ~(uintptr_t)1)) { id = i; break; }
+                if (id < 0) { Str m; id = hookInstall(im, off, 0, 0, 0, m, 0); }
+                if (id < 0) { bad += " " + std::to_string(sl) + "(нет места)"; continue; }
+                sc.push_back({sl, id}); g_slots[id].calls = 0; g_slots[id].t0 = hkNow();
+            }
+            return "считаю слоты " + std::to_string(a) + ".." + std::to_string(b) + ", повешено " + std::to_string(sc.size()) + (bad.empty() ? "" : ", не вышло:" + bad) + "\nТеперь делай одно действие и жми «Результат»\n";
+        }
+        if (sc.empty()) return "сначала «Слоты: старт»\n";
+        Str o; char t[160];
+        for (auto &pr : sc) {
+            Slot &h = g_slots[pr.second]; double sec = (hkNow() - h.t0) / 1000.0; uint32_t c = h.calls.load();
+            snprintf(t, sizeof t, "слот %d (%s): %u за %.1f с = %.1f/с\n", pr.first, hx(h.off).c_str(), c, sec, sec > 0 ? c / sec : 0.0); o += t;
+            h.calls = 0; h.t0 = hkNow();
+        }
+        return o;
+    }
     if (path == "wallres") return "последняя постановка: удачных " + std::to_string(g_wallOk.load()) + " из " + std::to_string(g_wallTry.load()) + "\n";
     if (path == "tick") {                                          // ищем функцию тика: вешаем лог на слот vtable GameMode и считаем вызовы в секунду (норма тика 20)
         size_t sl = decNum(q, "s", 10); sl = sl < 4 ? 4 : sl > 20 ? 20 : sl;
@@ -5158,7 +5183,7 @@ static Str route(const Str &path, const Params &q) {
         return "режим обновлён\n";
     }
 #else
-    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
+    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "gmscan" || path == "gmres" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
         return "эта сборка без Dobby: хуки недоступны (поиск, xref, hex и патчи работают)\n";
 #endif
     return "неизвестный маршрут\n";
