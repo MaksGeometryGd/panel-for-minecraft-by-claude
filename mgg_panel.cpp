@@ -1064,7 +1064,7 @@ static void veinPost(void *orig, uintptr_t *a, uintptr_t blk) {
 // ---- scaffold / air place: раз в кадр из хука GameMode (mode 12) зовём постановку блока (mode 13 запоминает её аргументы)
 static bool wPlayerPos(const Img &im, float p[3]);
 static bool wPlayerRot(const Img &im, float r[2]);
-struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; std::atomic<int> fbN{0}, bridge{1}, rad{0}; int fbLeft = 0, fbPos[3] = {0,0,0}, fbFace = 1; float lp[3] = {0,0,0}; long long lpT = 0; bool lpOk = false; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
+struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; std::atomic<int> fbN{0}, bridge{1}, rad{0}; int fbLeft = 0, fbPos[3] = {0,0,0}, fbFace = 1; float lp[3] = {0,0,0}; long long lpT = 0; bool lpOk = false; float lvl = 0; bool lvlOk = false; long long pl[24]; int pc[24][3]; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
 static AirCfg g_air;
 static bool g_airOn() { return g_air.scaf.load() + g_air.airD.load() > 0; }
 static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
@@ -1124,7 +1124,7 @@ static void airDestroy(uintptr_t gm) {
 static void airFrame(uintptr_t gm) {
     airDestroy(gm);
     long long t = airNow();
-    if (t - g_air.last < 50) return;
+    if (t - g_air.last < 40) return;
     int bs = g_air.bs.load(); bool sc = g_air.scaf.load(); int ad = g_air.airD.load(); int fn = g_air.fbN.load();
     if ((!sc && !ad && !fn) || bs < 0 || !g_slots[bs].used || !g_air.have) return;
     if (fn && g_air.fbLeft > 0) {                                // fast brick: продолжаем линию от последней твоей постановки в ту же сторону
@@ -1134,7 +1134,7 @@ static void airFrame(uintptr_t gm) {
         return;
     }
     if (!sc && !ad) return;
-    if (t - g_air.last < 60) return;
+    if (t - g_air.last < 40) return;
     float p[3]; if (!wPlayerPos(g_air.im, p)) { if (ad) { g_air.airD = 0; g_air.info = "позиция игрока не привязана (Mem -> Мастер -> Позиция)\n"; } return; }
     if (ad) {                                                    // одна постановка по взгляду на ad блоков
         float r[2]; g_air.airD = 0;
@@ -1151,6 +1151,11 @@ static void airFrame(uintptr_t gm) {
     bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1;   // 162 = авто: у ног дробная часть ~0, у глаз ~0.62
     float fy = p[1] - (isEye ? 1.62f : 0.0f);
     int T[3] = {(int)__builtin_floorf(p[0]), (int)__builtin_floorf(fy + 0.001f) - 1 + g_air.yo, (int)__builtin_floorf(p[2])};
+    float vy = (g_air.lpOk && t - g_air.lpT < 400) ? p[1] - g_air.lp[1] : 0.0f;   // вертикальная скорость за тик
+    int fall = 0;
+    if (__builtin_fabsf(vy) < 0.012f) { g_air.lvl = fy; g_air.lvlOk = true; }      // стоим: запоминаем уровень пола
+    else if (vy > 0.02f && g_air.lvlOk) T[1] = (int)__builtin_floorf(g_air.lvl + 0.001f) - 1 + g_air.yo;   // прыжок вверх: держим уровень пола, а не летим за игроком
+    else if (vy < -0.05f) fall = std::min(3, (int)(-vy * 3.0f) + 1);               // падение: дострой вниз с запасом
     int dir[2] = {0, 0};                                         // направление движения по смещению позиции
     if (g_air.lpOk && t - g_air.lpT < 400) {
         float vx = p[0] - g_air.lp[0], vz = p[2] - g_air.lp[2];
@@ -1160,14 +1165,20 @@ static void airFrame(uintptr_t gm) {
     g_air.lp[0] = p[0]; g_air.lp[1] = p[1]; g_air.lp[2] = p[2]; g_air.lpT = t; g_air.lpOk = true;
     g_air.last = t;
     char b[220]; snprintf(b, sizeof b, "scaffold: игрок %.2f %.2f %.2f (%s) -> блок %d %d %d, ход %d %d\n", p[0], p[1], p[2], isEye ? "Y глаз" : "Y ноги", T[0], T[1], T[2], dir[0], dir[1]); g_air.info = b;
-    airFill(gm, bs, T, dir);                                     // блок под ногами
+    auto put = [&](const int c[3]) {                             // не дёргаем игру повторно по той же клетке (меньше лагов и дёрганья)
+        for (int i = 0; i < 24; i++) if (g_air.pl[i] && t - g_air.pl[i] < 500 && g_air.pc[i][0] == c[0] && g_air.pc[i][1] == c[1] && g_air.pc[i][2] == c[2]) return;
+        static int rr2 = 0; int ix = rr2++ % 24; g_air.pl[ix] = t; for (int k = 0; k < 3; k++) g_air.pc[ix][k] = c[k];
+        airFill(gm, bs, c, dir);
+    };
+    put(T);                                                      // блок под ногами
+    for (int f = 1; f <= fall; f++) { int c[3] = {T[0], T[1] - f, T[2]}; put(c); }   // падаешь: ставим и ниже
     for (int rr = 1; rr <= g_air.rad.load(); rr++)               // площадка: кольца вокруг центра
         for (int dx = -rr; dx <= rr; dx++) for (int dz = -rr; dz <= rr; dz++) {
             if (std::max(std::abs(dx), std::abs(dz)) != rr) continue;
-            int T3[3] = {T[0] + dx, T[1], T[2] + dz}; airFill(gm, bs, T3, dir);
+            int T3[3] = {T[0] + dx, T[1], T[2] + dz}; put(T3);
         }
     if (g_air.bridge.load() && (dir[0] || dir[1])) {             // авто-бридж: и на шаг вперёд, опора берётся от только что поставленного
-        int T2[3] = {T[0] + dir[0], T[1], T[2] + dir[1]}; airFill(gm, bs, T2, dir);
+        int T2[3] = {T[0] + dir[0], T[1], T[2] + dir[1]}; put(T2);
     }
 }
 
