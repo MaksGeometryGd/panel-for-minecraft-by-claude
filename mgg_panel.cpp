@@ -1078,17 +1078,9 @@ static void airCall(uintptr_t gm, int bs, const int c[3], int face) {
 }
 static const int kOut[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
 // поставить блок в ячейку T: игра ставит только на грань существующего блока, поэтому пробуем соседей (снизу и 4 стороны); где опоры нет, вызов ничего не делает
-static void airFill(uintptr_t gm, int bs, const int T[3], const int pref[2]) {
-    int c[3] = {T[0], T[1] - 1, T[2]}; airCall(gm, bs, c, 1);
-    int ord[4][2] = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}};
-    if (pref[0] || pref[1]) { for (int k = 0; k < 4; k++) if (ord[k][0] == -pref[0] && ord[k][1] == -pref[1]) { int t0 = ord[0][0], t1 = ord[0][1]; ord[0][0] = ord[k][0]; ord[0][1] = ord[k][1]; ord[k][0] = t0; ord[k][1] = t1; break; } }
-    for (int k = 0; k < 4; k++) {
-        int d[3] = {ord[k][0], 0, ord[k][1]}; int f = 0;
-        for (int i = 0; i < 6; i++) if (kOut[i][0] == -d[0] && kOut[i][1] == -d[1] && kOut[i][2] == -d[2]) f = i;
-        int n[3] = {T[0] + d[0], T[1], T[2] + d[2]}; airCall(gm, bs, n, f);
-    }
-}
-struct DstCfg { std::atomic<int> nk{0}, dd{0}, tn{0}; int slot = -1; uintptr_t snap[3][16]; bool snapOk[3] = {false,false,false}; bool have = false; long long last = 0; int cur = 0; };
+// поставить блок в ячейку T: игра кладёт блок ровно в переданную позицию (опора не нужна), поэтому один вызов
+static void airFill(uintptr_t gm, int bs, const int T[3], const int pref[2]) { (void)pref; airCall(gm, bs, T, 1); }
+struct DstCfg { Str info; std::atomic<int> nk{0}, dd{0}, tn{0}; int slot = -1; uintptr_t snap[3][16]; bool snapOk[3] = {false,false,false}; bool have = false; long long last = 0; int cur = 0; };
 static DstCfg g_dst;
 static bool airFeet(const float p[3], float &fy) {                // Y ног: дробная часть ~0 у ног, ~0.62 у глаз
     float fr = p[1] - __builtin_floorf(p[1]);
@@ -1097,9 +1089,10 @@ static bool airFeet(const float p[3], float &fy) {                // Y ног: �
 }
 static void airDestroy(uintptr_t gm) {
     int nk = g_dst.nk.load(), dd = g_dst.dd.load(), tn = g_dst.tn.load();
-    if (!(nk || dd || tn) || !g_dst.have || g_dst.slot < 0 || !g_slots[g_dst.slot].used) return;
+    if (!(nk || dd || tn) || g_dst.slot < 0 || !g_slots[g_dst.slot].used) return;
+    if (!g_dst.have) { g_dst.info = "жду: сломай один блок руками, чтобы игра отдала параметры\n"; return; }
     long long t = airNow(); if (t - g_dst.last < 100) return;
-    float p[3]; if (!wPlayerPos(g_air.im, p)) return;
+    float p[3]; if (!wPlayerPos(g_air.im, p)) { g_dst.info = "позиция игрока не привязана или устарела (Mem -> Мастер -> Позиция -> Найти заново)\n"; return; }
     g_dst.last = t; float fy; airFeet(p, fy);
     int F[3] = {(int)__builtin_floorf(p[0]), (int)__builtin_floorf(fy + 0.001f), (int)__builtin_floorf(p[2])};
     std::vector<std::array<int, 3>> cells;
@@ -1116,7 +1109,8 @@ static void airDestroy(uintptr_t gm) {
         }
     }
     if (nk) for (int dy = 0; dy <= nk; dy++) for (int dx = -nk; dx <= nk; dx++) for (int dz = -nk; dz <= nk; dz++) cells.push_back({F[0] + dx, F[1] + dy, F[2] + dz});
-    if (cells.empty()) return;
+    if (cells.empty()) { g_dst.info = "нет клеток (для тоннеля нужен поворот камеры p_rot)\n"; return; }
+    { char b[200]; snprintf(b, sizeof b, "ломаю: игрок %.1f %.1f %.1f, ноги-блок %d %d %d, клеток %d\n", p[0], p[1], p[2], F[0], F[1], F[2], (int)cells.size()); g_dst.info = b; }
     Slot &D = g_slots[g_dst.slot]; int n = (int)cells.size(), cnt = std::min(n, 48);
     uintptr_t ar[8] = {gm, 0, 1, D.last[3], D.last[4], D.last[5], D.last[6], D.last[7]};
     for (int i = 0; i < 3; i++) if (g_dst.snapOk[i]) ar[3 + i] = (uintptr_t)g_dst.snap[i];
@@ -5049,7 +5043,7 @@ static Str route(const Str &path, const Params &q) {
             int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
             g_dst.slot = di; return "включено. Сломай один блок руками, чтобы игра отдала параметры, дальше ломает сам.\n";
         }
-        if (on == "3") return g_air.info.empty() ? "пока нет данных\n" : g_air.info;
+        if (on == "3") return (g_air.info.empty() ? Str("scaffold/air: нет данных\n") : g_air.info) + (g_dst.info.empty() ? Str("слом: нет данных\n") : g_dst.info);
         if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
         if (on == "0") { g_air.scaf = 0; g_air.fbN = 0; g_dst.nk = 0; g_dst.dd = 0; g_dst.tn = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
         size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
