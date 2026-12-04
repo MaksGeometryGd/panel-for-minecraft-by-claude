@@ -1083,67 +1083,32 @@ static const int kOut[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0
 // поставить блок в ячейку T: игра ставит только на грань существующего блока, поэтому пробуем соседей (снизу и 4 стороны); где опоры нет, вызов ничего не делает
 // поставить блок в ячейку T: игра кладёт блок ровно в переданную позицию (опора не нужна), поэтому один вызов
 static void airFill(uintptr_t gm, int bs, const int T[3], const int pref[2]) { (void)pref; airCall(gm, bs, T, 1); }
-struct DstCfg { Str info; std::atomic<int> nk{0}, dd{0}, tn{0}; int slot = -1; uintptr_t snap[3][16]; bool snapOk[3] = {false,false,false}; bool have = false; long long last = 0; int cur = 0; };
-static DstCfg g_dst;
 static bool airFeet(const float p[3], float &fy) {                // Y ног: дробная часть ~0 у ног, ~0.62 у глаз
     float fr = p[1] - __builtin_floorf(p[1]);
     bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1;
     fy = p[1] - (isEye ? 1.62f : 0.0f); return isEye;
 }
-static void airDestroy(uintptr_t gm) {
-    int nk = g_dst.nk.load(), dd = g_dst.dd.load(), tn = g_dst.tn.load();
-    if (!(nk || dd || tn) || g_dst.slot < 0 || !g_slots[g_dst.slot].used) return;
-    if (!g_dst.have) { g_dst.info = "жду: сломай один блок руками, чтобы игра отдала параметры\n"; return; }
-    long long t = airNow(); if (t - g_dst.last < 100) return;
-    float p[3]; if (!wPlayerPos(g_air.im, p)) { g_dst.info = "позиция игрока не привязана или устарела (Mem -> Мастер -> Позиция -> Найти заново)\n"; return; }
-    g_dst.last = t; float fy; airFeet(p, fy);
-    int F[3] = {(int)__builtin_floorf(p[0]), (int)__builtin_floorf(fy + 0.001f), (int)__builtin_floorf(p[2])};
-    std::vector<std::array<int, 3>> cells;
-    if (dd) cells.push_back({F[0], F[1] - 1, F[2]});
-    if (tn) {
-        float r[2];
-        if (wPlayerRot(g_air.im, r)) {
-            float pitch = (g_air.ro ? r[1] : r[0]) * 0.0174533f, yaw = (g_air.ro ? r[0] : r[1]) * 0.0174533f;
-            float dx = -__builtin_sinf(yaw) * __builtin_cosf(pitch), dy = -__builtin_sinf(pitch), dz = __builtin_cosf(yaw) * __builtin_cosf(pitch);
-            for (int k = 1; k <= tn; k++) {
-                int b[3] = {(int)__builtin_floorf(p[0] + dx * k), (int)__builtin_floorf(fy + 1.62f + dy * k), (int)__builtin_floorf(p[2] + dz * k)};
-                cells.push_back({b[0], b[1], b[2]}); cells.push_back({b[0], b[1] - 1, b[2]});
-            }
-        }
-    }
-    if (nk) for (int dy = 0; dy <= nk; dy++) for (int dx = -nk; dx <= nk; dx++) for (int dz = -nk; dz <= nk; dz++) cells.push_back({F[0] + dx, F[1] + dy, F[2] + dz});
-    if (cells.empty()) { g_dst.info = "нет клеток (для тоннеля нужен поворот камеры p_rot)\n"; return; }
-    { char b[200]; snprintf(b, sizeof b, "ломаю: игрок %.1f %.1f %.1f, ноги-блок %d %d %d, клеток %d\n", p[0], p[1], p[2], F[0], F[1], F[2], (int)cells.size()); g_dst.info = b; }
-    Slot &D = g_slots[g_dst.slot]; int n = (int)cells.size(), cnt = std::min(n, 48);
-    uintptr_t ar[8] = {gm, 0, 1, D.last[3], D.last[4], D.last[5], D.last[6], D.last[7]};
-    for (int i = 0; i < 3; i++) if (g_dst.snapOk[i]) ar[3 + i] = (uintptr_t)g_dst.snap[i];
-    g_inArea = true;
-    for (int i = 0; i < cnt; i++) {
-        int q[3]; const auto &c = cells[(g_dst.cur + i) % n]; q[0] = c[0]; q[1] = c[1]; q[2] = c[2];
-        ((uintptr_t(*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))D.orig)(ar[0], (uintptr_t)q, ar[2], ar[3], ar[4], ar[5], ar[6], ar[7]);
-    }
-    g_inArea = false; g_dst.cur = (g_dst.cur + cnt) % n;
-}
 // ---- финдер: ищет по имени блока (spawner = данжи/трайлы/шахты, diamond, debris, chest ...) в загруженных чанках вокруг игрока. Идёт кусками по кадру (главный поток, как и вызовы игры)
-struct DngHit { int x, y, z, n; };
+struct DngHit { int x, y, z, n, k; };
+static void autoFrame(uintptr_t gm);   // авто-поиск позиции и камеры (определён ниже)
 struct DngCfg {
-    std::atomic<int> on{0}; std::mutex m; Str key = "spawner"; int R = 48, yLo = -64, yHi = 64;
+    std::atomic<int> on{0}; std::mutex m; Str key = "spawner"; std::vector<Str> keys{"spawner"}; int R = 48, yLo = -64, yHi = 64;
     std::unordered_map<uintptr_t, char> isT; Str keyCached;
     int ox = 0, oy = 0, oz = 0; long long cur = 0, total = 0; bool scanning = false; long long nextAt = 0;
     std::vector<DngHit> cand, res; int px = 0, py = 0, pz = 0; long long scans = 0; Str err; uint32_t cells = 0, loaded = 0;
 };
 static DngCfg g_dng;
-static bool dngMatch(uintptr_t b, const Str &key) {                 // есть ли в именах блока подстрока key
+static int dngMatch(uintptr_t b, const std::vector<Str> &keys) {      // индекс цели, чьё имя есть среди имён блока (-1 = нет)
     for (int i = 0; i < 0x80; i += 4) {
         uintptr_t pp = 0; uint8_t pr[4];
         if (!guarded(&pp, (const void *)(b + i), 4) || pp < 0x10000 || pp == b || !guarded(pr, (const void *)pp, 4)) continue;
         for (int j = 0; j < 0x300; j += 4) {
             Str nm; if (!veinRdStr(pp + j, nm)) continue;
             for (char &c : nm) c = (char)tolower((unsigned char)c);
-            if (nm.find(key) != Str::npos) return true;
+            for (size_t k = 0; k < keys.size(); k++) if (nm.find(keys[k]) != Str::npos) return (int)k;
         }
     }
-    return false;
+    return -1;
 }
 static long long dngNs() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec; }
 static void dngFrame(uintptr_t gm) {
@@ -1169,11 +1134,11 @@ static void dngFrame(uintptr_t gm) {
             if (!b) continue;
             g_dng.loaded++;
             auto it = g_dng.isT.find(b); char f;
-            if (it == g_dng.isT.end()) { f = dngMatch(b, g_dng.key) ? 1 : 0; g_dng.isT[b] = f; } else f = it->second;
+            if (it == g_dng.isT.end()) { f = (char)(dngMatch(b, g_dng.keys) + 1); g_dng.isT[b] = f; } else f = it->second;
             if (!f) continue;
             bool merged = false;
-            for (DngHit &d : g_dng.cand) if (abs(d.x - x) <= 3 && abs(d.y - y) <= 3 && abs(d.z - z) <= 3) { d.n++; merged = true; break; }
-            if (!merged && g_dng.cand.size() < 200) g_dng.cand.push_back({x, y, z, 1});
+            for (DngHit &d : g_dng.cand) if (d.k == f - 1 && abs(d.x - x) <= 3 && abs(d.y - y) <= 3 && abs(d.z - z) <= 3) { d.n++; merged = true; break; }
+            if (!merged && g_dng.cand.size() < 300) g_dng.cand.push_back({x, y, z, 1, f - 1});
         }
         if (dngNs() - t0 > 2000000) return;                        // 2 мс на кадр
     }
@@ -1205,7 +1170,7 @@ static Str espFrame(const Img &im) {
     snprintf(t, sizeof t, "E1 %.4f\n", tv); o += t;
     struct Tg { float x, y, z; Str name; int n; }; std::vector<Tg> tg;
     if (g_espOn.load() == 2) { tg.push_back({ex, ey, ez + 5, "Ю +z", 1}); tg.push_back({ex, ey, ez - 5, "С -z", 1}); tg.push_back({ex + 5, ey, ez, "В +x", 1}); tg.push_back({ex - 5, ey, ez, "З -x", 1}); tg.push_back({ex, ey - 3, ez, "вниз", 1}); }
-    else { std::lock_guard<std::mutex> lk(g_dng.m); const std::vector<DngHit> &src = g_dng.res.empty() ? g_dng.cand : g_dng.res; for (const DngHit &d : src) tg.push_back({d.x + 0.5f, d.y + 0.5f, d.z + 0.5f, g_dng.key, d.n}); }
+    else { std::lock_guard<std::mutex> lk(g_dng.m); const std::vector<DngHit> &src = g_dng.res.empty() ? g_dng.cand : g_dng.res; for (const DngHit &d : src) tg.push_back({d.x + 0.5f, d.y + 0.5f, d.z + 0.5f, d.k >= 0 && d.k < (int)g_dng.keys.size() ? g_dng.keys[d.k] : g_dng.key, d.n}); }
     if (g_espOn.load() == 3 && tg.empty()) { tg.push_back({ex, ey, ez + 5, "Ю +z", 1}); tg.push_back({ex, ey, ez - 5, "С -z", 1}); tg.push_back({ex + 5, ey, ez, "В +x", 1}); tg.push_back({ex - 5, ey, ez, "З -x", 1}); }
     for (const Tg &g : tg) {
         float dx = g.x - ex, dy = g.y - ey, dz = g.z - ez; float z = dx * fx + dy * fyy + dz * fz; if (!useM && z < 0.2f) continue;
@@ -1222,24 +1187,26 @@ static Str espFrame(const Img &im) {
 }
 static Str dngReport() {
     std::lock_guard<std::mutex> lk(g_dng.m);
-    Str o = Str("Финдер «") + g_dng.key + "»: " + (g_dng.on.load() ? "включён" : "выключен") + ", радиус " + std::to_string(g_dng.R) + ", сканов " + std::to_string(g_dng.scans) + "\n";
+    Str o = Str("Финдер «") + g_dng.key + "»: " + (g_dng.on.load() ? "включён" : "выключен") + ", радиус " + std::to_string(g_dng.R) + ", Y " + std::to_string(g_dng.yLo) + ".." + std::to_string(g_dng.yHi) + ", сканов " + std::to_string(g_dng.scans) + "\n";
     if (g_dng.scanning && g_dng.total) o += "идёт скан: " + std::to_string((int)(100 * g_dng.cur / g_dng.total)) + "%\n";
     if (!g_dng.err.empty()) o += g_dng.err;
-    o += "клеток опрошено " + std::to_string(g_dng.cells) + ", из них загружено " + std::to_string(g_dng.loaded) + ", типов блоков узнано " + std::to_string(g_dng.isT.size()) + "\n";
-    std::vector<DngHit> r = g_dng.scanning ? g_dng.cand : g_dng.res; int px = g_dng.px, pz = g_dng.pz, py = g_dng.py;
-    std::sort(r.begin(), r.end(), [&](const DngHit &a, const DngHit &b) { long long da = (long long)(a.x - px) * (a.x - px) + (long long)(a.z - pz) * (a.z - pz), db = (long long)(b.x - px) * (b.x - px) + (long long)(b.z - pz) * (b.z - pz); return da < db; });
+    o += "клеток опрошено " + std::to_string(g_dng.cells) + ", загружено " + std::to_string(g_dng.loaded) + ", типов блоков " + std::to_string(g_dng.isT.size()) + "\n";
+    std::vector<DngHit> r = g_dng.scanning && !g_dng.cand.empty() ? g_dng.cand : g_dng.res; int px = g_dng.px, pz = g_dng.pz, py = g_dng.py;
+    std::sort(r.begin(), r.end(), [&](const DngHit &a, const DngHit &b) { long long da = (long long)(a.x - px) * (a.x - px) + (long long)(a.y - py) * (a.y - py) + (long long)(a.z - pz) * (a.z - pz), db = (long long)(b.x - px) * (b.x - px) + (long long)(b.y - py) * (b.y - py) + (long long)(b.z - pz) * (b.z - pz); return da < db; });
     if (r.empty()) o += "пока ничего не найдено (грузятся только чанки в радиусе прорисовки)\n";
-    char t[160];
+    else o += "найдено: " + std::to_string(r.size()) + " (ближайшие сверху)\n";
+    char t[200];
     for (size_t i = 0; i < r.size() && i < 40; i++) {
         int dx = r[i].x - px, dz = r[i].z - pz, dy = r[i].y - py; double d = sqrt((double)dx * dx + (double)dz * dz);
-        const char *dir = std::abs(dx) > std::abs(dz) ? (dx > 0 ? "восток" : "запад") : (dz > 0 ? "юг" : "север");
-        snprintf(t, sizeof t, "%d %d %d  (%.0f м, %s, %s%d по высоте)%s\n", r[i].x, r[i].y, r[i].z, d, dir, dy >= 0 ? "+" : "", dy, r[i].n > 1 ? ("  ×" + std::to_string(r[i].n)).c_str() : ""); o += t;
+        const char *dir = std::abs(dx) > std::abs(dz) ? (dx > 0 ? "В" : "З") : (dz > 0 ? "Ю" : "С");
+        Str nm = r[i].k >= 0 && r[i].k < (int)g_dng.keys.size() ? g_dng.keys[r[i].k] : g_dng.key;
+        snprintf(t, sizeof t, "%d %d %d  %s  %.0f м %s, %s%d по высоте%s\n", r[i].x, r[i].y, r[i].z, nm.c_str(), d, dir, dy >= 0 ? "+" : "", dy, r[i].n > 1 ? (" ×" + std::to_string(r[i].n)).c_str() : ""); o += t;
     }
     return o;
 }
 static void airFrame(uintptr_t gm) {
     dngFrame(gm);
-    airDestroy(gm);
+    autoFrame(gm);
     long long t = airNow();
     if (t - g_air.last < 40) return;
     int bs = g_air.bs.load(); bool sc = g_air.scaf.load(); int ad = g_air.airD.load(); int fn = g_air.fbN.load();
@@ -1337,10 +1304,6 @@ static uintptr_t hk(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uint
         g_air.have = true;
         int fn = g_air.fbN.load(); int ff = (int)(a[2] & 0xFF);
         if (fn > 0 && ff <= 5 && a[1] > 0x10000 && guarded(g_air.fbPos, (const void *)a[1], 12)) { g_air.fbFace = ff; g_air.fbLeft = fn; }   // fast brick: после твоей постановки догоняем цепочку
-    }
-    if (s.mode == 14 && !g_inArea) {
-        for (int i = 0; i < 3; i++) g_dst.snapOk[i] = a[3 + i] > 0x10000 && guarded(g_dst.snap[i], (const void *)a[3 + i], 64);
-        g_dst.have = true;
     }
     if (s.mode == 12 && !g_inArea) airFrame(a0);
     if (s.mode == 9) probeLog(s.arg, a, r);
@@ -1953,6 +1916,7 @@ static std::vector<MapR> memMaps(bool all) {
 #ifdef MGG_HAS_DOBBY
 // ---- авто-поиск матрицы вида в куче: блок 4x4 float с ортонормированным 3x3 и (0,0,0,1) в строке/столбце переноса; проверка по позиции игрока (R*p + t = 0)
 //      и по повороту камеры; плюс отпечаток проекционной матрицы (даёт точный FOV и пропорции)
+static float auAdiff(float a, float b) { float d = a - b; for (int i = 0; i < 4 && d > 180.f; i++) d -= 360.f; for (int i = 0; i < 4 && d < -180.f; i++) d += 360.f; return d; }
 struct MatState { std::mutex m; uintptr_t addr = 0; int rel = 0, fRow = 2, fSign = -1, lay = 0; float pb = 0, pa = 0; Str info; std::atomic<int> busy{0}; long long lastTry = 0; int nc = 0, np = 0; };
 static MatState g_mat;
 static bool matBlock(const float *m, const float p[3], float fy, const float f3[2][3], int roTry, float R[3][3], float t[3], int &lay, int &rel, int &fRow, int &fSign, double &score) {
@@ -1981,50 +1945,101 @@ static bool matBlock(const float *m, const float p[3], float fy, const float f3[
     }
     return score < 1e8;
 }
+// Поиск матрицы вида, версия 2. Что изменилось:
+//  1) два прохода по куче: сначала шаг 16 байт (матрицы обычно выровнены, это в 4 раза быстрее), и только если ничего не нашлось — шаг 4;
+//  2) у кандидата проверяется определитель (поворот, а не отражение/масштаб) и ортонормированность;
+//  3) кандидаты перепроверяются несколько раз подряд на живых позиции и повороте (устаревшие копии и случайные совпадения отваливаются);
+//  4) если камера крутилась, а блок памяти не менялся — это «мёртвая» копия, ей штраф;
+//  5) проекционная матрица рядом (в пределах 512 байт) со своим FOV даёт бонус.
 static void matScan(Img im) {
+    long long tStart = airNow();
     float p[3]; float r[2]; bool hp = wPlayerPos(im, p), hr = wPlayerRot(im, r);
-    if (!hp) { std::lock_guard<std::mutex> lk(g_mat.m); g_mat.info = "нет позиции игрока (p_pos)\n"; g_mat.busy = 0; return; }
-    float fy; { float pp[3] = {p[0], p[1], p[2]}; float fr = pp[1] - __builtin_floorf(pp[1]); bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1; fy = pp[1] - (isEye ? 1.62f : 0.f); }
-    float f3[2][3] = {{0, 0, 1}, {0, 0, 1}}; int roTry = -1;
-    if (hr) {
+    if (!hp) { std::lock_guard<std::mutex> lk(g_mat.m); g_mat.info = "нет позиции игрока (запусти «Авто-поиск» в Финдере)\n"; g_mat.busy = 0; return; }
+    auto predict = [&](const float rr[2], float f3[2][3]) {
         for (int ro = 0; ro < 2; ro++) {
-            float pitch = (ro ? r[1] : r[0]) * 0.0174533f, yaw = (ro ? r[0] : r[1]) * 0.0174533f;
+            float pitch = (ro ? rr[1] : rr[0]) * 0.0174533f, yaw = (ro ? rr[0] : rr[1]) * 0.0174533f;
             f3[ro][0] = -__builtin_sinf(yaw) * __builtin_cosf(pitch); f3[ro][1] = -__builtin_sinf(pitch); f3[ro][2] = __builtin_cosf(yaw) * __builtin_cosf(pitch);
         }
-        roTry = g_air.ro ? 1 : 0;
-    }
+    };
+    auto feetY = [&](const float pp[3]) { float fy; airFeet(pp, fy); return fy; };
+    float f3[2][3] = {{0, 0, 1}, {0, 0, 1}}; int roTry = -1;
+    if (hr) { predict(r, f3); roTry = g_air.ro ? 1 : 0; }
     float fovv = 0; wFov(im, fovv); float tbWant = (fovv > 20.f && fovv < 160.f) ? 1.0f / __builtin_tanf(fovv * 0.0174533f * 0.5f) : 0.f;
     std::vector<MapR> regs = memMaps(false); std::vector<uint8_t> buf(1 << 20);
-    struct Cd { uintptr_t a; double sc; int lay, rel; }; std::vector<Cd> cd; float pb = 0, pa = 0; double pbest = 1e9; int np = 0;
-    for (const MapR &mr : regs) {
-        for (uintptr_t a = mr.s; a < mr.e;) {
-            size_t len = std::min<size_t>(buf.size(), mr.e - a);
-            if (!guarded(buf.data(), (const void *)a, len)) { a += 4096; continue; }
-            size_t lim = len >= 64 ? len - 64 : 0;
-            for (size_t i = 0; i <= lim; i += 4) {
-                const float *m = (const float *)(buf.data() + i);
-                uint32_t w15; memcpy(&w15, m + 15, 4);
-                if (w15 == 0x3F800000u) {
-                    float R[3][3], t[3]; int lay, rel, fr, fs; double sc;
-                    if (matBlock(m, p, fy, f3, roTry, R, t, lay, rel, fr, fs, sc) && cd.size() < 400) cd.push_back({a + i, sc, lay, rel});
-                } else if (w15 == 0) {                              // проекция: m0,m5 != 0, нули на местах, ±1 в m11 или m14
-                    auto z0 = [&](int k) { return m[k] == 0.f; };
-                    if (z0(1) && z0(2) && z0(3) && z0(4) && z0(6) && z0(7) && z0(8) && z0(9) && z0(12) && z0(13) && m[0] > 0.2f && m[5] > 0.3f && m[5] < 6.f && m[0] < m[5] && m[5] / m[0] < 3.3f) {
-                        bool e = (__builtin_fabsf(m[11]) == 1.f && m[14] != 0.f && __builtin_fabsf(m[14]) < 1e5f) || (__builtin_fabsf(m[14]) == 1.f && m[11] != 0.f && __builtin_fabsf(m[11]) < 1e5f);
-                        if (e) { np++; double d = tbWant > 0 ? __builtin_fabs(m[5] - tbWant) / tbWant : 0.0; if (d < pbest && (tbWant <= 0 || d < 0.1)) { pbest = d; pb = m[5]; pa = m[0]; } }
+    struct Cd { uintptr_t a; double sc; int lay, rel; };
+    std::vector<Cd> cd; std::vector<std::pair<uintptr_t, float>> projs; float pb = 0, pa = 0; double pbest = 1e9; int np = 0, passes = 0; size_t scanned = 0;
+    float fy0 = feetY(p);
+    for (int pass = 0; pass < 2 && cd.empty(); pass++) {
+        const size_t step = pass == 0 ? 16 : 4; passes++; np = 0; projs.clear();
+        for (const MapR &mr : regs) {
+            for (uintptr_t a = mr.s; a < mr.e;) {
+                size_t len = std::min<size_t>(buf.size(), mr.e - a);
+                if (!guarded(buf.data(), (const void *)a, len)) { a += 4096; continue; }
+                scanned += len;
+                size_t lim = len >= 64 ? len - 64 : 0;
+                for (size_t i = 0; i <= lim; i += step) {
+                    if (((a + i) & (step - 1)) != 0) continue;
+                    const float *m = (const float *)(buf.data() + i);
+                    uint32_t w15; memcpy(&w15, m + 15, 4);
+                    if (w15 == 0x3F800000u) {
+                        float R[3][3], t[3]; int lay, rel, fr, fs; double sc;
+                        if (matBlock(m, p, fy0, f3, roTry, R, t, lay, rel, fr, fs, sc) && cd.size() < 600) {
+                            double det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+                            if (__builtin_fabs(__builtin_fabs(det) - 1.0) < 0.02) cd.push_back({a + i, sc, lay, rel});
+                        }
+                    } else if (w15 == 0) {                              // проекция: m0,m5 != 0, нули на местах, ±1 в m11 или m14
+                        auto z0 = [&](int k) { return m[k] == 0.f; };
+                        if (z0(1) && z0(2) && z0(3) && z0(4) && z0(6) && z0(7) && z0(8) && z0(9) && z0(12) && z0(13) && m[0] > 0.2f && m[5] > 0.3f && m[5] < 6.f && m[0] < m[5] && m[5] / m[0] < 3.3f) {
+                            bool e = (__builtin_fabsf(m[11]) == 1.f && m[14] != 0.f && __builtin_fabsf(m[14]) < 1e5f) || (__builtin_fabsf(m[14]) == 1.f && m[11] != 0.f && __builtin_fabsf(m[11]) < 1e5f);
+                            if (e) {
+                                np++; if (projs.size() < 400) projs.push_back({a + i, m[5]});
+                                double d = tbWant > 0 ? __builtin_fabs(m[5] - tbWant) / tbWant : 0.0; if (d < pbest && (tbWant <= 0 || d < 0.1)) { pbest = d; pb = m[5]; pa = m[0]; }
+                            }
+                        }
                     }
                 }
+                a += len >= 64 ? len - 64 : len;
+                if (len < buf.size()) break;
             }
-            a += len >= 64 ? len - 64 : len;
-            if (len < buf.size()) break;
         }
     }
+    // ---- перепроверка кандидатов на живых данных
     std::sort(cd.begin(), cd.end(), [](const Cd &x, const Cd &y) { return x.sc < y.sc; });
+    if (cd.size() > 48) cd.resize(48);
+    struct Ver { Cd c; double sum; int n, bad, changed; uint8_t first[64]; bool haveFirst; };
+    std::vector<Ver> vs; for (const Cd &c : cd) { Ver v; v.c = c; v.sum = 0; v.n = 0; v.bad = 0; v.changed = 0; v.haveFirst = false; vs.push_back(v); }
+    float rotFirst[2] = {0, 0}, rotLast[2] = {0, 0}; bool rotHave = false;
+    const int ROUNDS = cd.empty() ? 0 : 5;
+    for (int round = 0; round < ROUNDS; round++) {
+        if (round) usleep(180000);
+        float pp[3], rr[2]; if (!wPlayerPos(im, pp)) continue;
+        bool hr2 = wPlayerRot(im, rr); float g3[2][3] = {{0, 0, 1}, {0, 0, 1}}; int rt = -1;
+        if (hr2) { predict(rr, g3); rt = g_air.ro ? 1 : 0; if (!rotHave) { rotFirst[0] = rr[0]; rotFirst[1] = rr[1]; rotHave = true; } rotLast[0] = rr[0]; rotLast[1] = rr[1]; }
+        float fy2 = feetY(pp);
+        for (Ver &v : vs) {
+            uint8_t raw[64]; if (!guarded(raw, (const void *)v.c.a, 64)) { v.bad++; continue; }
+            float R[3][3], t[3]; int lay, rel, fr, fs; double sc;
+            if (!matBlock((const float *)raw, pp, fy2, g3, rt, R, t, lay, rel, fr, fs, sc)) { v.bad++; continue; }
+            v.sum += sc; v.n++;
+            if (!v.haveFirst) { memcpy(v.first, raw, 64); v.haveFirst = true; } else if (memcmp(v.first, raw, 64) != 0) v.changed++;
+        }
+    }
+    float dRot = rotHave ? fabsf(auAdiff(rotLast[0], rotFirst[0])) + fabsf(auAdiff(rotLast[1], rotFirst[1])) : 0.f;
+    for (Ver &v : vs) {
+        double mean = v.n ? v.sum / v.n : 1e9;
+        if (v.bad >= 2 || !v.n) mean += 5.0;                                     // нестабильный кандидат
+        if (dRot > 3.f && v.changed == 0) mean += 0.35;                          // камера крутилась, а блок стоит: мёртвая копия
+        for (const auto &pj : projs) if (pj.first > v.c.a ? pj.first - v.c.a < 512 : v.c.a - pj.first < 512) { mean -= 0.04; break; }
+        v.c.sc = mean;
+    }
+    std::sort(vs.begin(), vs.end(), [](const Ver &x, const Ver &y) { return x.c.sc < y.c.sc; });
+    long long ms = airNow() - tStart;
     std::lock_guard<std::mutex> lk(g_mat.m);
     g_mat.nc = (int)cd.size(); g_mat.np = np; g_mat.pb = pb; g_mat.pa = pa;
-    char t2[200]; Str o = "матрица вида: кандидатов " + std::to_string(cd.size()) + (hr ? "" : " (поворот не привязан: проверка только по позиции)") + ", проекций " + std::to_string(np) + (pb > 0 ? ", FOV из проекции ок" : "") + "\n";
-    for (size_t k = 0; k < cd.size() && k < 5; k++) { snprintf(t2, sizeof t2, "  %s  оценка %.3f  %s  %s\n", hx(cd[k].a).c_str(), cd[k].sc, cd[k].lay == 1 ? "строки" : "столбцы", cd[k].rel ? "относительно камеры" : "абсолютная"); o += t2; }
-    if (!cd.empty()) { g_mat.addr = cd[0].a; g_mat.lay = cd[0].lay; g_mat.rel = cd[0].rel; } else g_mat.addr = 0;
+    char t2[240]; Str o = "матрица вида v2: проходов " + std::to_string(passes) + ", просмотрено " + std::to_string(scanned >> 20) + " МБ за " + std::to_string(ms) + " мс, кандидатов " + std::to_string(cd.size()) + (hr ? "" : " (поворот не привязан: проверка только по позиции)") + ", проекций " + std::to_string(np) + (pb > 0 ? ", FOV из проекции ок" : "") + "\n";
+    for (size_t k = 0; k < vs.size() && k < 5; k++) { snprintf(t2, sizeof t2, "  %s  оценка %.3f  %s  %s%s\n", hx(vs[k].c.a).c_str(), vs[k].c.sc, vs[k].c.lay == 1 ? "строки" : "столбцы", vs[k].c.rel ? "относительно камеры" : "абсолютная", vs[k].changed ? "  живая" : ""); o += t2; }
+    bool good = !vs.empty() && vs[0].c.sc < 1.5;
+    if (good) { g_mat.addr = vs[0].c.a; g_mat.lay = vs[0].c.lay; g_mat.rel = vs[0].c.rel; } else { g_mat.addr = 0; if (!vs.empty()) o += "кандидаты не прошли перепроверку (оценка > 1.5): покрути камеру и повтори\n"; }
     g_mat.info = o; g_mat.busy = 0;
 }
 static void matScanAsync(const Img &im) {
@@ -2502,6 +2517,9 @@ static int csState(CsSlot &s, const Img &im, uintptr_t &a) {
     a = s.a; return 1;
 }
 
+#ifdef MGG_HAS_DOBBY
+static bool auOn();                                  // авто-поиск позиции/камеры включён (определено ниже)
+#endif
 static void csThread() {
     for (;;) {
         usleep(60000);
@@ -2509,7 +2527,7 @@ static void csThread() {
 #ifdef MGG_HAS_DOBBY
         {   // позиция/поворот: если адрес устарел (смена мира), ищем заново раз в 3 с, без блокировки на время поиска
             static long long lastTry = 0; long long nowt = (long long)time(nullptr);
-            if (nowt - lastTry >= 3 && g_airOn()) {
+            if (nowt - lastTry >= 3 && (g_airOn() || g_dng.on.load() || g_espOn.load() || auOn())) {
                 for (CsSlot &s : g_cslot) {
                     if (!csVol(s) || !csHas(s) || s.sg.w.empty() || (s.a && csOkVol(s, s.sg, s.base, s.a))) continue;
                     lastTry = nowt; CsSig sg = s.sg; CsSlot cp = s; uintptr_t base = g_air.im.base, fa = 0;
@@ -2723,11 +2741,330 @@ static Str wFields(uintptr_t base, const std::vector<WField> &fs) {
     return o;
 }
 
-static bool wPlayerPos(const Img &im, float p[3]) {
+#ifdef MGG_HAS_DOBBY
+// =====================================================================================================================
+// Все слоты vtable GameMode как источники кадра. Раньше финдер, Scaffold и авто-поиск зависели от одного слота (9): на другой сборке он
+// не тикал, и всё молчало. Теперь в vtable GameMode (и подклассов) каждая запись, кроме деструкторов, заменяется переходником: он зовёт
+// оригинал, считает вызов и (не чаще раза в ~12 мс) даёт тик airFrame(this). Сколько слотов в vtable (у тебя 59) определяется по коду.
+// =====================================================================================================================
+static const int GMA_MAX = 64;
+typedef uintptr_t (*GmaFn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+static uintptr_t g_gmaOrig[GMA_MAX]; static std::atomic<uint32_t> g_gmaCalls[GMA_MAX]; static uint32_t g_gmaPrev[GMA_MAX]; static long long g_gmaPrevT = 0;
+struct GmaPatch { uintptr_t addr; uint32_t orig; int slot; };
+static std::vector<GmaPatch> g_gmaPatched; static std::vector<uintptr_t> g_gmaVt;      // g_gmaVt: адреса «слота 0» всех подпатченных vtable
+static int g_gmaN = 0; static std::atomic<int> g_gmaOn{0}; static std::mutex g_gmaMx; static std::atomic<long long> g_gmaLast{0}; static std::atomic<uint32_t> g_gmaTicks{0};
+static void gmaTick(uintptr_t a0) {
+    if (!g_gmaOn.load()) return;
+    static thread_local bool in = false; if (in || g_inArea) return;
+    long long t = airNow(); if (t - g_gmaLast.load() < 12) return;
+    uintptr_t vt = 0; if (a0 < 0x10000 || !guarded(&vt, (const void *)a0, 4)) return;
+    bool ok = false; for (uintptr_t b : g_gmaVt) if (b == vt) { ok = true; break; }      // this должен быть объектом семейства GameMode, а не чужого класса с общей функцией
+    if (!ok) return;
+    in = true; g_gmaLast = t; g_gmaTicks++;
+    airFrame(a0);
+    in = false;
+}
+template <int N>
+static uintptr_t gmaTr(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    g_gmaCalls[N].fetch_add(1, std::memory_order_relaxed);
+    uintptr_t r = ((GmaFn)g_gmaOrig[N])(a0, a1, a2, a3, a4, a5, a6, a7);
+    gmaTick(a0);
+    return r;
+}
+template <int N> struct GmaMk { static void fill(GmaFn *t) { t[N] = &gmaTr<N>; GmaMk<N - 1>::fill(t); } };
+template <> struct GmaMk<-1> { static void fill(GmaFn *) {} };
+static Str gmaInstall(const Img &im) {                 // "" = готово
+    std::lock_guard<std::mutex> lk(g_gmaMx);
+    if (g_gmaOn.load()) return "";
+    Str why; uintptr_t v = gmVtable(im, why); if (!v) return why;
+    static GmaFn tbl[GMA_MAX]; static bool filled = false; if (!filled) { GmaMk<GMA_MAX - 1>::fill(tbl); filled = true; }
+    int n = 0; std::unordered_map<uint32_t, int> bySlot;
+    for (int i = 0; i < GMA_MAX; i++) {                   // длина vtable: идём, пока записи указывают на код
+        if (!segAt(im, v + 4 * i, 4)) break;
+        uint32_t fp = *(const uint32_t *)(v + 4 * i); const Seg *sg = segAt(im, fp & ~1u, 4);
+        if (!sg || !sg->x) break;
+        n = i + 1; g_gmaOrig[i] = fp;
+        if (i >= 2 && !bySlot.count(fp)) bySlot[fp] = i;  // слоты 0 и 1 (деструкторы) не трогаем; одинаковые функции в разных слотах — берём первый
+    }
+    if (n < 4) return "vtable GameMode слишком короткая (" + std::to_string(n) + "): другая сборка?\n";
+    g_gmaN = n; g_gmaPatched.clear(); g_gmaVt.clear();
+    long pg = sysconf(_SC_PAGESIZE);
+    for (int pass = 0; pass < 2 && g_gmaPatched.empty(); pass++)
+        for (const Seg &g : im.segs) {
+            if (!g.r || g.x) continue;
+            if (pass == 0 && !(v >= g.s && v < g.e)) continue;
+            for (uintptr_t a = (g.s + 3) & ~(uintptr_t)3; a + 4 <= g.e; a += 4) {
+                uint32_t w = *(const uint32_t *)a; if (w < 0x10000) continue;
+                auto it = bySlot.find(w); if (it == bySlot.end()) continue;
+                int sl = it->second; uintptr_t base = a - 4 * (uintptr_t)sl;
+                if (a != v + 4 * sl) {                                                            // другая vtable: должна быть настоящей (offset_to_top = 0, затем указатель на typeinfo) и целиком в этом сегменте
+                    if (base < g.s + 8 || base + 4 * 8 > g.e || *(const uint32_t *)(base - 8) != 0 || *(const uint32_t *)(base - 4) < 0x10000) continue;
+                }
+                uintptr_t page = a & ~(uintptr_t)(pg - 1);
+                if (!g.w) mprotect((void *)page, pg, PROT_READ | PROT_WRITE);
+                *(volatile uint32_t *)a = (uint32_t)(uintptr_t)tbl[sl];
+                if (!g.w) mprotect((void *)page, pg, PROT_READ);
+                g_gmaPatched.push_back({a, w, sl});
+                bool have = false; for (uintptr_t b : g_gmaVt) if (b == base) { have = true; break; }
+                if (!have) g_gmaVt.push_back(base);
+            }
+        }
+    if (g_gmaPatched.empty()) return "не нашёл записей vtable GameMode для подмены\n";
+    for (int i = 0; i < GMA_MAX; i++) { g_gmaCalls[i] = 0; g_gmaPrev[i] = 0; } g_gmaPrevT = airNow();
+    g_gmaOn = 1; return "";
+}
+static Str gmaRemove() {
+    std::lock_guard<std::mutex> lk(g_gmaMx);
+    if (!g_gmaOn.load() && g_gmaPatched.empty()) return "слоты не были подменены\n";
+    g_gmaOn = 0; long pg = sysconf(_SC_PAGESIZE); int n = 0;
+    for (const GmaPatch &p : g_gmaPatched) {
+        uintptr_t page = p.addr & ~(uintptr_t)(pg - 1);
+        mprotect((void *)page, pg, PROT_READ | PROT_WRITE);                   // vtable в .data.rel.ro: на время записи открываем страницу
+        *(volatile uint32_t *)p.addr = p.orig; n++;
+    }
+    g_gmaPatched.clear(); g_gmaVt.clear();
+    return "слоты GameMode возвращены на место: " + std::to_string(n) + " записей\n";
+}
+static Str gmaReport() {
+    std::lock_guard<std::mutex> lk(g_gmaMx);
+    if (!g_gmaOn.load()) return "слоты GameMode: выключено\n";
+    long long now = airNow(); double dt = (now - g_gmaPrevT) / 1000.0; if (dt < 0.2) dt = 0.2;
+    Str o = "слоты GameMode: все " + std::to_string(g_gmaN) + " слотов в vtable, подменено записей " + std::to_string(g_gmaPatched.size()) + ", vtable: " + std::to_string(g_gmaVt.size()) + ", тиков " + std::to_string(g_gmaTicks.load()) + "\nслот  вызовов/с\n"; char t[64];
+    std::vector<std::pair<uint32_t, int>> rows;
+    for (int i = 0; i < g_gmaN && i < GMA_MAX; i++) { uint32_t c = g_gmaCalls[i].load(); uint32_t d = c - g_gmaPrev[i]; g_gmaPrev[i] = c; if (d) rows.push_back({d, i}); }
+    g_gmaPrevT = now;
+    std::sort(rows.begin(), rows.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
+    for (size_t k = 0; k < rows.size() && k < 30; k++) { snprintf(t, sizeof t, "%d  %.1f\n", rows[k].second, rows[k].first / dt); o += t; }
+    if (rows.empty()) o += "вызовов нет (ты не в мире?)\n";
+    return o;
+}
+// включить источник кадров: all = все слоты GameMode, иначе один слот fs через Dobby-хук (режим 12)
+static Str ensureTicks(const Img &im, bool all, size_t fs) {
+    g_air.im = im;
+    if (!g_vein.getRegion) g_vein.getRegion = (im.base + (0xA65CD54 & ~(uintptr_t)1)) | 1;
+    if (all) return gmaInstall(im);
+    Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
+    for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (fo & ~(uintptr_t)1)) { g_slots[i].mode = 12; return ""; }
+    Str m; if (hookInstall(im, fo, 12, 0, 0, m, 0) < 0) return "не встал хук кадра: " + m + "\n";
+    return "";
+}
+
+// =====================================================================================================================
+// Авто-поиск позиции и камеры игрока. Источник — Player* из GameMode (this+4). Собираем кандидатов в самом объекте игрока и в тех, на кого он
+// ссылается (3 float подряд = позиция, 2 float подряд = поворот в градусах), несколько секунд следим за ними, пока ты ходишь и крутишь камеру,
+// и берём тех, кто ведёт себя как позиция/поворот. Найденные адреса привязываются как p_pos / p_rot (сигнатура сохраняется в файл).
+// =====================================================================================================================
+struct AuPos { int ri; uint32_t off; float lo[3], hi[3], last[3]; float path; bool bad; };
+struct AuRot { int ri; uint32_t off; float lo[2], hi[2], last[2], path[2]; bool bad; };
+struct AuCfg {
+    std::mutex m; std::atomic<int> on{0}; int phase = 0;                      // 0 стоп, 1 сбор, 2 готово, 3 не вышло
+    long long t0 = 0, last = 0; int samples = 0; uintptr_t pl = 0;
+    std::vector<uintptr_t> ra; std::vector<size_t> rl; std::vector<std::vector<uint8_t>> cur, okp;
+    std::vector<AuPos> pc; std::vector<AuRot> rc;
+    Str info; uintptr_t posA = 0, rotA = 0; int ro = 0; bool posOk = false, rotOk = false; int tries = 0; Img im; bool matStarted = false;
+};
+static AuCfg g_au;
+static bool auOn() { return g_au.on.load() != 0; }
+static bool auReadAll() {                                     // перечитать все области (обычным куском, при сбое — по 0x40)
+    bool any = false;
+    for (size_t i = 0; i < g_au.ra.size(); i++) {
+        size_t len = g_au.rl[i]; g_au.cur[i].resize(len); g_au.okp[i].assign(len / 0x40, 0);
+        if (guarded(g_au.cur[i].data(), (const void *)g_au.ra[i], len)) { std::fill(g_au.okp[i].begin(), g_au.okp[i].end(), 1); any = true; continue; }
+        for (size_t k = 0; k < len / 0x40; k++) if (guarded(g_au.cur[i].data() + k * 0x40, (const void *)(g_au.ra[i] + k * 0x40), 0x40)) { g_au.okp[i][k] = 1; any = true; }
+    }
+    return any;
+}
+static bool auWordsOk(int ri, uint32_t off, int nw) { size_t a = off / 0x40, b = (off + 4 * nw - 1) / 0x40; return b < g_au.okp[ri].size() && g_au.okp[ri][a] && g_au.okp[ri][b]; }
+static void auCollect(uintptr_t pl) {
+    g_au.ra.clear(); g_au.rl.clear(); g_au.cur.clear(); g_au.okp.clear(); g_au.pc.clear(); g_au.rc.clear();
+    g_au.ra.push_back(pl); g_au.rl.push_back(0x1800);
+    static uint32_t w[0x400];
+    if (guarded(w, (const void *)pl, sizeof w)) {
+        std::set<uintptr_t> seen;
+        for (int i = 0; i < 0x400 && g_au.ra.size() < 260; i++) {
+            uintptr_t q = w[i]; if (q < 0x100000 || q == pl || (q & 3)) continue;
+            if (segAt(g_au.im, q, 4)) continue;                // указатели в саму библиотеку (vtable, строки) не нужны
+            uint8_t t[4]; if (!guarded(t, (const void *)q, 4)) continue;
+            if (!seen.insert(q).second) continue;
+            g_au.ra.push_back(q); g_au.rl.push_back(0x300);
+        }
+    }
+    g_au.cur.resize(g_au.ra.size()); g_au.okp.resize(g_au.ra.size());
+}
+static void auSeed() {                                        // первый образец: отбираем кандидатов по виду значений
+    for (size_t ri = 0; ri < g_au.ra.size(); ri++) {
+        size_t len = g_au.cur[ri].size(); const uint8_t *b = g_au.cur[ri].data();
+        for (uint32_t off = 0; off + 12 <= len; off += 4) {
+            const float *f = (const float *)(b + off);
+            if (g_au.pc.size() < 8000 && auWordsOk((int)ri, off, 3)) {
+                float x = f[0], y = f[1], z = f[2];
+                if (x == x && y == y && z == z && fabsf(x) < 3e7f && fabsf(z) < 3e7f && y > -256.f && y < 800.f && (fabsf(x) > 1e-3f || fabsf(z) > 1e-3f) && fabsf(y) > 1e-3f && !(fabsf(x) < 1e-30f && fabsf(z) < 1e-30f))
+                    g_au.pc.push_back({(int)ri, off, {x, y, z}, {x, y, z}, {x, y, z}, 0.f, false});
+            }
+            if (g_au.rc.size() < 16000 && auWordsOk((int)ri, off, 2)) {
+                float a = f[0], c = f[1];
+                if (a == a && c == c && fabsf(a) <= 361.f && fabsf(c) <= 361.f && fabsf(a) + fabsf(c) > 1e-3f && (fabsf(a) <= 90.5f || fabsf(c) <= 90.5f))
+                    g_au.rc.push_back({(int)ri, off, {a, c}, {a, c}, {a, c}, {0.f, 0.f}, false});
+            }
+        }
+    }
+}
+static void auUpdate() {
+    for (AuPos &c : g_au.pc) {
+        if (c.bad) continue;
+        if (!auWordsOk(c.ri, c.off, 3)) { c.bad = true; continue; }
+        const float *f = (const float *)(g_au.cur[c.ri].data() + c.off); float v[3] = {f[0], f[1], f[2]};
+        if (!(v[0] == v[0] && v[1] == v[1] && v[2] == v[2]) || fabsf(v[0]) > 3e7f || fabsf(v[2]) > 3e7f || v[1] < -256.f || v[1] > 800.f) { c.bad = true; continue; }
+        float dx = v[0] - c.last[0], dy = v[1] - c.last[1], dz = v[2] - c.last[2];
+        if (fabsf(dx) > 6.f || fabsf(dz) > 6.f || fabsf(dy) > 8.f) { c.bad = true; continue; }     // позиция не прыгает на 6 блоков за 0.1 с
+        c.path += sqrtf(dx * dx + dz * dz);
+        for (int k = 0; k < 3; k++) { if (v[k] < c.lo[k]) c.lo[k] = v[k]; if (v[k] > c.hi[k]) c.hi[k] = v[k]; c.last[k] = v[k]; }
+    }
+    for (AuRot &c : g_au.rc) {
+        if (c.bad) continue;
+        if (!auWordsOk(c.ri, c.off, 2)) { c.bad = true; continue; }
+        const float *f = (const float *)(g_au.cur[c.ri].data() + c.off); float v[2] = {f[0], f[1]};
+        if (!(v[0] == v[0] && v[1] == v[1]) || fabsf(v[0]) > 361.f || fabsf(v[1]) > 361.f) { c.bad = true; continue; }
+        for (int k = 0; k < 2; k++) {
+            float d = fabsf(auAdiff(v[k], c.last[k])); if (d > 120.f) { c.bad = true; break; }
+            c.path[k] += d; if (v[k] < c.lo[k]) c.lo[k] = v[k]; if (v[k] > c.hi[k]) c.hi[k] = v[k]; c.last[k] = v[k];
+        }
+    }
+}
+static Str auBind(const Img &im, const char *name, uintptr_t a) {         // "" = привязано
+    CsSlot *s = csSlot(name); if (!s) return "нет привязки";
+    CsSig sg; Str err; if (!csBuild(im, a, sg, err)) return err;
+    csSave(*s, sg);
     std::lock_guard<std::mutex> lk(g_cm);
-    CsSlot *s = csSlot("p_pos"); uintptr_t a = 0;
-    if (!s || csState(*s, im, a) != 1) return false;
-    return guarded(p, (const void *)a, 12);
+    s->sg = sg; s->tried = true; s->a = a; s->base = im.base; s->msg.clear(); s->freeze = false;
+    return "";
+}
+static std::atomic<uintptr_t> g_auDirPos, g_auDirRot;                       // запасной вариант: адрес без сигнатуры (если csBuild отказал)
+static void auFinish() {                                      // выбор лучших кандидатов и привязка; под g_au.m
+    // ---- позиция
+    if (!g_au.posOk) {
+        std::vector<const AuPos *> ok;
+        for (const AuPos &c : g_au.pc) {
+            if (c.bad) continue;
+            float rx = c.hi[0] - c.lo[0], rz = c.hi[2] - c.lo[2], ry = c.hi[1] - c.lo[1];
+            if (rx < 0.4f && rz < 0.4f) continue;                               // не двигался: не позиция
+            if (rx > 3000.f || rz > 3000.f || ry > 200.f) continue;
+            if (c.path > 3.5f * (rx + rz) + 3.f) continue;                      // дёргается туда-сюда: не позиция
+            ok.push_back(&c);
+        }
+        if (!ok.empty()) {
+            // позиция, предыдущая позиция, глаза, края хитбокса идут вместе: берём самую большую «семью» и в ней серединное значение
+            std::vector<std::pair<int, const AuPos *>> sup;
+            for (const AuPos *a : ok) { int n = 0; for (const AuPos *b : ok) if (fabsf(a->last[0] - b->last[0]) < 1.2f && fabsf(a->last[2] - b->last[2]) < 1.2f && fabsf(a->hi[0] - a->lo[0] - (b->hi[0] - b->lo[0])) < 0.5f + 0.2f * (a->hi[0] - a->lo[0])) n++; sup.push_back({n, a}); }
+            std::sort(sup.begin(), sup.end(), [](const std::pair<int, const AuPos *> &a, const std::pair<int, const AuPos *> &b) { return a.first > b.first; });
+            int top = sup[0].first; std::vector<const AuPos *> fam;
+            for (auto &e : sup) if (e.first >= top - 1 && fam.size() < 40 && fabsf(e.second->last[0] - sup[0].second->last[0]) < 1.2f && fabsf(e.second->last[2] - sup[0].second->last[2]) < 1.2f) fam.push_back(e.second);
+            std::sort(fam.begin(), fam.end(), [](const AuPos *a, const AuPos *b) { return a->last[0] + a->last[2] < b->last[0] + b->last[2]; });
+            std::vector<const AuPos *> order; size_t mid = fam.size() / 2;
+            for (size_t d = 0; d < fam.size(); d++) { long k = (long)mid + ((d & 1) ? (long)((d + 1) / 2) : -(long)(d / 2)); if (k >= 0 && k < (long)fam.size()) order.push_back(fam[k]); }
+            uintptr_t fallback = 0; Str fbErr; int tried = 0;
+            for (const AuPos *c : order) {
+                if (tried++ >= 8) break;
+                uintptr_t a = g_au.ra[c->ri] + c->off; Str e = auBind(g_au.im, "p_pos", a);
+                if (e.empty()) { g_au.posA = a; g_au.posOk = true; g_auDirPos = 0; fallback = 0; break; }
+                if (!fallback) { fallback = a; fbErr = e; }
+            }
+            if (!g_au.posOk && fallback) { g_auDirPos = fallback; g_au.posA = fallback; g_au.posOk = true; g_au.info = "позиция читается по прямому адресу, без сигнатуры (" + fbErr + ")\n"; }
+        }
+    }
+    // ---- камера (поворот)
+    if (!g_au.rotOk) {
+        struct Pick { const AuRot *c; float score; int ro; }; std::vector<Pick> ok;
+        for (const AuRot &c : g_au.rc) {
+            if (c.bad) continue;
+            uintptr_t a = g_au.ra[c.ri] + c.off;
+            if (g_au.posOk && a + 8 > g_au.posA && a < g_au.posA + 12) continue;      // не пересекаться с позицией
+            float r0 = c.hi[0] - c.lo[0], r1 = c.hi[1] - c.lo[1];
+            bool b0 = fabsf(c.lo[0]) <= 90.5f && fabsf(c.hi[0]) <= 90.5f, b1 = fabsf(c.lo[1]) <= 90.5f && fabsf(c.hi[1]) <= 90.5f;
+            int pitchIx;                                                                // какой из двух — pitch
+            if (b0 && !b1) pitchIx = 0; else if (b1 && !b0) pitchIx = 1; else if (b0 && b1) pitchIx = r0 <= r1 ? 0 : 1; else continue;
+            float yawRange = pitchIx == 0 ? r1 : r0, yawPath = c.path[1 - pitchIx];
+            if (yawRange < 6.f || yawPath < 6.f) continue;                              // камеру не крутили
+            if (yawPath > 8.f * yawRange + 20.f) continue;                               // дрожит
+            ok.push_back({&c, c.path[0] + c.path[1], pitchIx});
+        }
+        if (!ok.empty()) {
+            std::sort(ok.begin(), ok.end(), [](const Pick &a, const Pick &b) { return a.score > b.score; });
+            for (size_t i = 0; i < ok.size() && i < 12; i++) {
+                if (ok[i].score < ok[0].score * 0.85f) break;                           // «сглаженные» копии с запаздыванием не берём
+                uintptr_t a = g_au.ra[ok[i].c->ri] + ok[i].c->off; Str e = auBind(g_au.im, "p_rot", a);
+                if (e.empty() || i + 1 == ok.size() || ok[i + 1].score < ok[0].score * 0.85f) {
+                    if (!e.empty()) g_auDirRot = a; else g_auDirRot = 0;
+                    g_au.rotA = a; g_au.ro = ok[i].ro; g_au.rotOk = true; g_air.ro = ok[i].ro; break;
+                }
+            }
+        }
+    }
+}
+static Str auStatusLine() {
+    char b[240]; Str o;
+    snprintf(b, sizeof b, "позиция: %s%s, камера: %s%s, образцов %d, кандидатов %d/%d\n", g_au.posOk ? "найдена " : "нет", g_au.posOk ? hx(g_au.posA).c_str() : "", g_au.rotOk ? "найдена " : "нет", g_au.rotOk ? (hx(g_au.rotA) + " ro=" + std::to_string(g_au.ro)).c_str() : "", g_au.samples, (int)g_au.pc.size(), (int)g_au.rc.size());
+    return b;
+}
+static void autoFrame(uintptr_t gm) {
+    if (!g_au.on.load()) return;
+    long long now = airNow();
+    std::lock_guard<std::mutex> lk(g_au.m);
+    if (now - g_au.last < 100) return; g_au.last = now;
+    uintptr_t pl = 0;
+    if (gm < 0x10000 || !guarded(&pl, (const void *)(gm + 4), 4) || pl < 0x10000) return;    // GameMode+4 = Player*
+    if (g_au.phase == 2) {                                         // готово: следим, не сменился ли игрок (новый мир) — тогда ищем заново
+        if (pl != g_au.pl && now - g_au.t0 > 3000) { g_au.phase = 1; g_au.posOk = g_au.rotOk = false; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = now; g_au.info = "игрок сменился (новый мир): ищу заново — походи и покрути камеру\n"; }
+        return;
+    }
+    if (g_au.phase != 1) return;
+    if (g_au.ra.empty() || pl != g_au.pl) {                       // начало сбора
+        if (g_au.pl && pl != g_au.pl) { g_au.posOk = g_au.rotOk = false; g_au.t0 = now; }   // игрок другой (новый мир): прежние находки не годятся
+        g_au.pl = pl; g_au.samples = 0; auCollect(pl);
+        if (!auReadAll()) { g_au.info = "объект игрока не читается\n"; return; }
+        auSeed(); g_au.samples = 1; g_au.t0 = g_au.t0 ? g_au.t0 : now;
+        g_au.info = "собрал кандидатов: " + std::to_string(g_au.pc.size()) + " позиций, " + std::to_string(g_au.rc.size()) + " поворотов. Теперь ходи и крути камеру\n";
+        return;
+    }
+    if (!auReadAll()) return;
+    auUpdate(); g_au.samples++;
+    if (g_au.samples >= 6 && g_au.samples % 4 == 0) auFinish();
+    if (g_au.posOk && g_au.rotOk) {
+        g_au.phase = 2; g_au.t0 = now;
+        g_au.info = "готово. " + auStatusLine(); g_au.ra.clear(); g_au.cur.clear(); g_au.okp.clear(); g_au.pc.clear(); g_au.rc.clear();
+        if (!g_au.matStarted) { g_au.matStarted = true; matScanAsync(g_au.im); }
+    } else {
+        g_au.info = Str(g_au.posOk ? "позиция есть" : "жду, пока ты пройдёшь несколько шагов") + "; " + (g_au.rotOk ? "камера есть" : "жду, пока ты покрутишь камеру") + "\n" + auStatusLine();
+        if (now - g_au.t0 > 90000) { g_au.phase = 3; g_au.info = "не нашёл за 90 с. " + auStatusLine() + "Попробуй ещё раз: пройди 5–10 шагов и покрути камеру в стороны\n"; }
+    }
+}
+static Str auRoute(const Img &im, const Params &q) {
+    Str on = P(q, "on", "2");
+    if (on == "0") { std::lock_guard<std::mutex> lk(g_au.m); g_au.on = 0; g_au.phase = 0; g_au.ra.clear(); return "авто-поиск остановлен\n"; }
+    if (on == "1") {
+        bool all = P(q, "gm", "all") != "9"; size_t fs = decNum(q, "fs", 9);
+        Str e = ensureTicks(im, all, fs); if (!e.empty()) return e;
+        { std::lock_guard<std::mutex> lk(g_au.m); g_au.im = im; g_au.phase = 1; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = 0; g_au.posOk = g_au.rotOk = false; g_au.matStarted = false; g_au.info = "жду кадр игры…\n"; g_au.on = 1; }
+        return "авто-поиск запущен. Пройди несколько шагов и покрути камеру: позиция и поворот привяжутся сами\n";
+    }
+    std::lock_guard<std::mutex> lk(g_au.m);
+    Str o = Str("авто-поиск: ") + (g_au.on.load() ? (g_au.phase == 2 ? "готово" : g_au.phase == 3 ? "не вышло" : "ищу") : "выключен") + "\n";
+    if (!g_au.info.empty()) o += g_au.info;
+    return o;
+}
+#endif
+
+static bool wPlayerPos(const Img &im, float p[3]) {
+    {
+        std::lock_guard<std::mutex> lk(g_cm);
+        CsSlot *s = csSlot("p_pos"); uintptr_t a = 0;
+        if (s && csState(*s, im, a) == 1 && guarded(p, (const void *)a, 12)) return true;
+    }
+#ifdef MGG_HAS_DOBBY
+    uintptr_t d = g_auDirPos.load();                              // авто-поиск не смог собрать сигнатуру: читаем прямой адрес
+    if (d && guarded(p, (const void *)d, 12) && p[0] == p[0] && p[1] == p[1] && p[2] == p[2] && fabsf(p[0]) < 3e7f && fabsf(p[2]) < 3e7f) return true;
+#endif
+    return false;
 }
 static bool wFov(const Img &im, float &f) {
     std::lock_guard<std::mutex> lk(g_cm);
@@ -2736,10 +3073,16 @@ static bool wFov(const Img &im, float &f) {
     return guarded(&f, (const void *)a, 4);
 }
 static bool wPlayerRot(const Img &im, float r[2]) {
-    std::lock_guard<std::mutex> lk(g_cm);
-    CsSlot *s = csSlot("p_rot"); uintptr_t a = 0;
-    if (!s || csState(*s, im, a) != 1) return false;
-    return guarded(r, (const void *)a, 8);
+    {
+        std::lock_guard<std::mutex> lk(g_cm);
+        CsSlot *s = csSlot("p_rot"); uintptr_t a = 0;
+        if (s && csState(*s, im, a) == 1 && guarded(r, (const void *)a, 8)) return true;
+    }
+#ifdef MGG_HAS_DOBBY
+    uintptr_t d = g_auDirRot.load();
+    if (d && guarded(r, (const void *)d, 8) && r[0] == r[0] && r[1] == r[1] && fabsf(r[0]) <= 361.f && fabsf(r[1]) <= 361.f) return true;
+#endif
+    return false;
 }
 
 static double g_wpx = 0, g_wpy = 0, g_wpz = 0; static long long g_wpt = 0; static bool g_wph = false;
@@ -3958,18 +4301,21 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class=zr><b>площадка</b><select id=scr><option value=0>1x1</option><option value=1>3x3</option><option value=2>5x5</option></select><b>бридж</b><select id=scb><option value=1>вкл</option><option value=0>выкл</option></select><b>Y</b><select id=sce><option value=162>авто</option><option value=0>ноги</option></select><b>дист.</b><select id=scd><option>2</option><option selected>4</option><option>6</option><option>8</option></select></div>
 <button class=s onclick="call('scaf',{air:v('scd')})">Air place: поставить</button>
 <div class=zr><b>Fast brick</b><select id=fbn><option>2</option><option>4</option><option selected>6</option><option>8</option></select><button class=s onclick="call('scaf',{on:5,fb:v('fbn')})">Вкл</button><button class=s onclick="call('scaf',{on:5,fb:0})">Выкл</button></div></div>
-<div class=card><h3>Разрушение</h3>
-<div class=zr><b>Nuker</b><select id=dnk><option>1</option><option selected>2</option><option>3</option><option>4</option></select><button class=s onclick="call('scaf',{on:6,nk:v('dnk')})">Вкл</button><button class=s onclick="call('scaf',{on:6,nk:0})">Выкл</button></div>
-<div class=zr><b>Тоннель</b><select id=dtn><option>2</option><option selected>4</option><option>6</option><option>8</option></select><button class=s onclick="call('scaf',{on:6,tn:v('dtn')})">Вкл</button><button class=s onclick="call('scaf',{on:6,tn:0})">Выкл</button></div>
-<div class=zr><b>Копать вниз</b><button class=s onclick="call('scaf',{on:6,dd:1})">Вкл</button><button class=s onclick="call('scaf',{on:6,dd:0})">Выкл</button></div>
-<button class=s onclick="call('scaf',{on:3})">Инфо (что считает Scaffold / слом)</button></div>
-<div class=card><h3>Финдер (данжи / руды)</h3>
-<div class=zr><b>ищем</b><select id=dfk><option value=spawner>спаунеры (данжи)</option><option value=diamond>алмазы</option><option value=debris>древние обломки</option><option value=chest>сундуки</option><option value=emerald>изумруды</option></select><b>радиус</b><select id=dfr><option>32</option><option selected>48</option><option>64</option><option>96</option></select></div>
-<div class=zr><b>ESP</b><button class=s onclick="call('scaf',{on:8,m:1})">Цели</button><button class=s onclick="call('scaf',{on:8,m:2})">Тест</button><button class=s onclick="call('scaf',{on:8,m:3})">Матрица</button><button class=s onclick="call('matrep',{})">Что нашла</button><button class=s onclick="call('scaf',{on:8,m:0})">Выкл</button><select id=esro><option value=0>ro 0</option><option value=1>ro 1</option></select><button class=s onclick="call('scaf',{on:8,m:2,ro:v('esro')})">ro</button></div>
-<div class=zr><button class=s onclick="call('scaf',{on:7,k:v('dfk'),r:v('dfr')})">Вкл</button><button class=s onclick="call('scaf',{on:7})">Список</button><button class=s onclick="call('scaf',{on:7,r:0})">Выкл</button></div></div>
+<div class=card><h3>Финдер</h3>
+<div class=zr><b>цель</b><select id=dfk onchange="dgKey()"><option value=spawner>Данжи (спаунеры)</option><option value="spawner,chest">Данжи + сундуки</option><option value=diamond>Алмазы</option><option value=debris>Древние обломки</option><option value=emerald>Изумруды</option><option value=gold>Золото</option><option value=iron>Железо</option><option value=redstone>Редстоун</option><option value=lapis>Лазурит</option><option value=chest>Сундуки</option><option value="diamond,debris,emerald">Ценные руды</option><option value=custom>Своё…</option></select></div>
+<div class=zr id=dfcw style="display:none"><input id=dfc placeholder="имена через запятую: spawner,diamond"></div>
+<div class=zr><b>радиус</b><select id=dfr><option>32</option><option selected>48</option><option>64</option><option>96</option></select><b>Y</b><input id=dfy1 value=-64 inputmode=numeric style="width:46px"><b>..</b><input id=dfy2 value=64 inputmode=numeric style="width:46px"></div>
+<div class=zr><b>кадры</b><select id=dfg><option value=all>все слоты GameMode</option><option value=9>только слот 9</option></select></div>
+<div class=zr><button onclick="dgStart()">Старт</button><button class=s onclick="dgStop()">Стоп</button><button class=s onclick="dgList()">Обновить</button></div>
+<div class=zr><b>авто</b><button class=s onclick="dgAuto()">Позиция и камера</button><button class=s onclick="call('autopos',{on:2})">Статус</button><button class=s onclick="call('autopos',{on:0})">Стоп</button></div>
+<div class=zr><b>ESP</b><button class=s onclick="call('scaf',{on:8,m:1})">Цели</button><button class=s onclick="call('scaf',{on:8,m:3})">По матрице</button><button class=s onclick="call('scaf',{on:8,m:0})">Выкл</button></div>
+<details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Диагностика</summary>
+<div class=zr><button class=s onclick="call('matrep',{})">Что нашла матрица</button><button class=s onclick="call('scaf',{on:8,m:2})">ESP тест</button><select id=esro><option value=0>ro 0</option><option value=1>ro 1</option></select><button class=s onclick="call('scaf',{on:8,m:2,ro:v('esro')})">ro</button></div>
+<div class=zr><button class=s onclick="call('gmall',{on:1})">Все слоты вкл</button><button class=s onclick="call('gmall',{on:0})">Выкл</button><button class=s onclick="call('gmall',{on:2})">Вызовы по слотам</button></div></details>
+<pre id=dgo style="white-space:pre-wrap;font-size:11px;margin:6px 0 0">Нажми «Старт». Если позиция и камера ещё не привязаны, авто-поиск запустится сам: пройди несколько шагов и покрути камеру.</pre></div>
 <div class=card><h3>Слоты GameMode</h3>
 <div class=zr><b>класс</b><select id=vtc><option>GameMode</option><option>LocalPlayer</option><option>Player</option><option>Mob</option><option>Actor</option></select><b>слоты</b><input id=vta value=0 style="width:44px"><b>..</b><input id=vtb value=14 style="width:44px"></div>
-<div class=zr><button class=s onclick="call('vtdump',{c:v('vtc'),from:v('vta'),n:60})">Список слотов</button><button class=s onclick="call('gmscan',{c:v('vtc'),a:v('vta'),b:v('vtb')})">Старт</button><button class=s onclick="call('gmres',{})">Результат</button></div></div>
+<div class=zr><button class=s onclick="call('vtdump',{c:v('vtc'),from:v('vta'),n:64})">Список слотов</button><button class=s onclick="call('gmscan',{c:v('vtc'),a:v('vta'),b:v('vtb')})">Старт</button><button class=s onclick="call('gmall',{on:2})">Все слоты: вызовы</button><button class=s onclick="call('gmres',{})">Результат</button></div></div>
 <div class=card><h3>Линия</h3>
 <div class="fn c" onclick="bpGo('line')"><div class=nm>Линия (мост)<div class=sub>продолжает постановку</div></div><div class=sw id=lnsw></div></div>
 <div class=zr><b>длина</b><select id=lnv><option>2</option><option>3</option><option selected>4</option><option>6</option><option>8</option></select></div></div>
@@ -3990,7 +4336,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <button onclick="fnSave()">Сохранить патчи сессии как функцию</button></div>
 <div class=card><h3><svg class=ic><use href="#i-bolt"/></svg>Заготовки (хуки)</h3>
 <div id=prl><small>…</small></div>
-<div class=grid3 style="margin-top:6px"><button class=s onclick="call('gmslots',{n:40})">Слоты GameMode</button><button class=s onclick="call('hooks',{})">Список хуков</button><button class=s onclick="call('hooksave',{})">Запомнить хуки</button></div>
+<div class=grid3 style="margin-top:6px"><button class=s onclick="call('gmslots',{n:64})">Слоты GameMode</button><button class=s onclick="call('hooks',{})">Список хуков</button><button class=s onclick="call('hooksave',{})">Запомнить хуки</button></div>
 </div>
 <div class=card><h3><svg class=ic><use href="#i-search"/></svg>Лимиты (константы)</h3>
 <div class=row><input id=lf1 value=30 inputmode=decimal><input id=lf2 value=110 inputmode=decimal><select id=lt style="flex:.6"><option value=f>float</option><option value=i>int</option></select></div>
@@ -4422,6 +4768,14 @@ let PL=0;
 async function plInit(){plUi(await api('place',{on:2}))}
 async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('plsl')});syncAll()}
 function plGo(){plSend(PL?0:1)}
+let DGT=0;
+function dgKey(){document.getElementById('dfcw').style.display=v('dfk')=='custom'?'flex':'none'}
+function dgOut(t){document.getElementById('dgo').textContent=String(t).trim()}
+function dgTarget(){const k=v('dfk');return k=='custom'?(v('dfc')||'spawner'):k}
+async function dgList(){const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});dgOut(b.trim()+'\n\n'+a)}
+async function dgStart(){dgOut(await api('scaf',{on:7,k:dgTarget(),r:v('dfr'),ylo:v('dfy1'),yhi:v('dfy2'),gm:v('dfg'),auto:1}));clearInterval(DGT);DGT=setInterval(dgList,3000)}
+async function dgStop(){clearInterval(DGT);DGT=0;dgOut(await api('scaf',{on:7,r:0}))}
+async function dgAuto(){dgOut(await api('autopos',{on:1,gm:v('dfg')}));clearInterval(DGT);DGT=setInterval(dgList,3000)}
 let SC=0;
 async function scGo(){await call('scaf',SC?{on:0}:{on:1,eye:v('sce'),br:v('scb'),rad:v('scr')});SC=SC?0:1;document.getElementById('scsw').className='sw '+(SC?'on':'')}
 let BP='0';
@@ -4559,6 +4913,7 @@ function preMod(c,id,n,def){return{c,id,n,
  sub:()=>{const p=S.pre[id];return p&&p.on?'вкл':p&&p.ds=='-'?'нужен адрес':''},
  tg:on=>call('pre',{id,on:on?1:0,a:gv(id,'a'),s:gv(id,'s'),v:gv(id,'v')}),live:1,
  set:[{id:'a',l:'адрес',t:'in',d:'',ph:'hex функции'},{id:'s',l:'слот',t:'in',d:'',ph:'vtable GameMode'},{id:'v',l:'значение',t:'in',d:def},{t:'note',f:()=>(S.pre[id]||{}).hint||''}]}}
+let DGON=0;
 const MODS=[
 {c:'Мир',id:'md',n:'Multiple destroy',st:()=>S.zone.startsWith('1')?1:0,sub:()=>S.zone.startsWith('1')?S.zone.trim().split(' ').slice(1).join('x'):'',
  tg:on=>call('zone',on?{on:1,w:gv('md','w'),h:gv('md','h'),d:gv('md','d')}:{on:0}),live:1,
@@ -4578,13 +4933,14 @@ const MODS=[
  tg:on=>call('bplace',on?{on:1,m:'wall',v:gv('wp','v'),n:gv('wp','n')}:{on:0}),live:1,set:[{id:'v',l:'отступ',t:'sel',o:[1,2,3,4,5,6,7,8],d:1},{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,5,6,7,8],d:1}]},
 {c:'Мир',id:'sf',n:'Scaffold',st:()=>(S.sc||'').startsWith('1')?1:0,sub:()=>'',
  tg:on=>call('scaf',on?{on:1,eye:gv('sf','e'),br:gv('sf','b'),rad:gv('sf','r')}:{on:0}),live:0,set:[{id:'r',l:'площадка',t:'sel',o:[['0','1x1'],['1','3x3'],['2','5x5']],d:'0'},{id:'e',l:'Y',t:'sel',o:[['162','авто'],['0','ноги']],d:'162'},{id:'b',l:'бридж',t:'sel',o:[['1','вкл'],['0','выкл']],d:'1'}]},
-{c:'Мир',id:'dg',n:'Финдер данжей (спаунеры)',st:()=>0,sub:()=>'',
- tg:on=>call('scaf',on?{on:7,k:'spawner',r:gv('dg','r')}:{on:7,r:0}),live:0,set:[{id:'r',l:'радиус',t:'sel',o:[32,48,64,96],d:48},{t:'btns',b:[['Список',()=>call('scaf',{on:7})]]}]},
-{c:'Мир',id:'nk',n:'Nuker (ломать вокруг)',st:()=>0,sub:()=>'',
- tg:on=>call('scaf',{on:6,nk:on?gv('nk','r'):0}),live:0,set:[{id:'r',l:'радиус',t:'sel',o:[1,2,3,4],d:2}]},
-{c:'Мир',id:'dd',n:'Копать вниз',st:()=>0,sub:()=>'',tg:on=>call('scaf',{on:6,dd:on?1:0}),live:0},
-{c:'Мир',id:'tn',n:'Тоннель по взгляду',st:()=>0,sub:()=>'',
- tg:on=>call('scaf',{on:6,tn:on?gv('tn','l'):0}),live:0,set:[{id:'l',l:'длина',t:'sel',o:[2,3,4,6,8],d:4}]},
+{c:'Мир',id:'dg',n:'Финдер',st:()=>DGON?1:0,sub:()=>DGON?gv('dg','k'):'',
+ tg:on=>{DGON=on?1:0;return call('scaf',on?{on:7,k:gv('dg','k'),r:gv('dg','r'),ylo:gv('dg','y1'),yhi:gv('dg','y2'),gm:gv('dg','g'),auto:1}:{on:7,r:0})},live:0,
+ set:[{id:'k',l:'цель',t:'sel',o:[['spawner','Данжи (спаунеры)'],['spawner,chest','Данжи + сундуки'],['diamond','Алмазы'],['debris','Древние обломки'],['emerald','Изумруды'],['gold','Золото'],['iron','Железо'],['redstone','Редстоун'],['lapis','Лазурит'],['chest','Сундуки'],['diamond,debris,emerald','Ценные руды']],d:'spawner'},
+ {id:'r',l:'радиус',t:'sel',o:[32,48,64,96],d:48},{id:'y1',l:'Y от',t:'in',d:'-64'},{id:'y2',l:'Y до',t:'in',d:'64'},
+ {id:'g',l:'кадры',t:'sel',o:[['all','все слоты GameMode'],['9','только слот 9']],d:'all'},
+ {t:'btns',b:[['Обновить',async()=>{const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});log(b.trim()+'\n\n'+a)}],['Авто: позиция и камера',()=>call('autopos',{on:1,gm:gv('dg','g')})],['Статус авто',()=>call('autopos',{on:2})]]},
+ {t:'btns',b:[['ESP цели',()=>call('scaf',{on:8,m:1})],['ESP матрица',()=>call('scaf',{on:8,m:3})],['ESP выкл',()=>call('scaf',{on:8,m:0})],['Что нашла матрица',()=>call('matrep',{})]]},
+ {t:'btns',b:[['Все слоты вкл',()=>call('gmall',{on:1})],['Все слоты выкл',()=>call('gmall',{on:0})],['Вызовы по слотам',()=>call('gmall',{on:2})]]}]},
 {c:'Мир',id:'fb',n:'Fast brick',st:()=>0,sub:()=>'',
  tg:on=>call('scaf',{on:5,fb:on?gv('fb','n'):0}),live:0,set:[{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,6,8],d:4}]},
 {c:'Мир',id:'ap',n:'Air place',k:'set',set:[{id:'d',l:'дист.',t:'sel',o:[2,3,4,6,8],d:4},{t:'btns',b:[['Поставить',()=>call('scaf',{air:gv('ap','d')})]]}]},
@@ -5327,40 +5683,34 @@ static Str route(const Str &path, const Params &q) {
             int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
             g_air.bs = bi; return "Fast brick включён: поставь блок и держи, цепочка дойдёт сама\n";
         }
-        if (on == "6") {                                           // разрушение: nk=R ауру (0..4), dd=1 копать вниз, tn=L тоннель по взгляду (0..8)
-            g_dst.nk = (int)std::min<size_t>(decNum(q, "nk", 0), 4); g_dst.dd = P(q, "dd") == "1" ? 1 : 0; g_dst.tn = (int)std::min<size_t>(decNum(q, "tn", 0), 8);
-            g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0);
-            if (!(g_dst.nk.load() || g_dst.dd.load() || g_dst.tn.load())) return "разрушение выключено\n";
-            g_air.im = im; g_dst.have = false;
-            Str why; uintptr_t fo = findGameModeSlot(im, 9, why); if (!fo) return why;
-            uintptr_t dof = findDestroyBlock(im, why); if (!dof) return why;
-            auto setup = [&](uintptr_t off, int mode) -> int {
-                for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (off & ~(uintptr_t)1)) { g_slots[i].mode = mode; return i; }
-                Str m; return hookInstall(im, off, mode, 0, 0, m, 0);
-            };
-            int di = setup(dof, 14); if (di < 0) return "не встал хук слома\n";
-            int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
-            g_dst.slot = di; return "включено. Сломай один блок руками, чтобы игра отдала параметры, дальше ломает сам.\n";
-        }
-        if (on == "7") {                                           // финдер: k=подстрока имени блока (spawner, diamond, debris, chest), r радиус 16..96; r=0 выключить; без параметров = список
+        if (on == "7") {                                           // финдер: k=цели через запятую (spawner,diamond,...), r радиус 16..96 (0 = выключить), ylo/yhi, gm=all|9 источник кадров, auto=1 запустить авто-поиск позиции/камеры; без параметров = список
             if (!P(q, "k").empty() || !P(q, "r").empty()) {
                 size_t rr = decNum(q, "r", 48);
                 if (rr == 0) { g_dng.on = 0; return "финдер выключен\n"; }
-                { std::lock_guard<std::mutex> lk(g_dng.m); Str k = P(q, "k", g_dng.key.c_str()); for (char &c : k) c = (char)tolower((unsigned char)c); if (k.empty() || k.size() > 30) k = "spawner"; g_dng.key = k;
-                  g_dng.R = (int)std::min<size_t>(96, std::max<size_t>(16, rr)); g_dng.scanning = false; g_dng.nextAt = 0; g_dng.res.clear(); g_dng.err.clear();
+                std::vector<Str> ks; { Str raw = P(q, "k", g_dng.key.c_str()), cur; raw += ',';
+                    for (char c : raw) { if (c == ',' || c == ' ') { if (cur.size() >= 2 && cur.size() <= 30 && ks.size() < 6) ks.push_back(cur); cur.clear(); } else { char l = (char)tolower((unsigned char)c); if (isalnum((unsigned char)l) || l == '_' || l == ':') cur += l; } } }
+                if (ks.empty()) ks.push_back("spawner");
+                Str joined; for (size_t k = 0; k < ks.size(); k++) joined += (k ? "," : "") + ks[k];
+                { std::lock_guard<std::mutex> lk(g_dng.m);
+                  g_dng.keys = ks; g_dng.key = joined; g_dng.isT.clear(); g_dng.keyCached = joined;
+                  g_dng.R = (int)std::min<size_t>(96, std::max<size_t>(16, rr)); g_dng.scanning = false; g_dng.nextAt = 0; g_dng.res.clear(); g_dng.cand.clear(); g_dng.err.clear();
                   g_dng.yLo = (int)(P(q, "ylo").empty() ? -64 : atoi(P(q, "ylo").c_str())); g_dng.yHi = (int)(P(q, "yhi").empty() ? 64 : atoi(P(q, "yhi").c_str())); if (g_dng.yHi < g_dng.yLo) g_dng.yHi = g_dng.yLo; if (g_dng.yHi - g_dng.yLo > 200) g_dng.yHi = g_dng.yLo + 200; }
-                g_air.im = im; if (!g_vein.getRegion) g_vein.getRegion = (im.base + (0xA65CD54 & ~(uintptr_t)1)) | 1;
-                size_t fs = decNum(q, "fs", 9); Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
-                bool ok = false; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].off == (fo & ~(uintptr_t)1)) { g_slots[i].mode = 12; ok = true; break; }
-                if (!ok) { Str m; if (hookInstall(im, fo, 12, 0, 0, m, 0) < 0) return "не встал хук кадра: " + m + "\n"; }
-                g_dng.on = 1; return "финдер включён: «" + g_dng.key + "», радиус " + std::to_string(g_dng.R) + ". Через несколько секунд нажми «Список»\n";
+                g_air.im = im; uintptr_t grv = 0; if (hexNum(q, "gr", grv)) g_vein.getRegion = (im.base + (grv & ~(uintptr_t)1)) | 1;
+                bool allSl = P(q, "gm", "all") != "9";
+                Str te = ensureTicks(im, allSl, decNum(q, "fs", 9)); if (!te.empty()) return te;
+                Str extra;
+                if (P(q, "auto", "1") == "1") {
+                    float pt[3];
+                    if (!wPlayerPos(im, pt)) { Params aq; aq["on"] = "1"; aq["gm"] = allSl ? "all" : "9"; extra = "позиция не привязана: " + auRoute(im, aq); }
+                }
+                g_dng.on = 1; return "финдер включён: «" + g_dng.key + "», радиус " + std::to_string(g_dng.R) + ", кадры: " + (allSl ? "все слоты GameMode (" + std::to_string(g_gmaN) + ")" : "слот " + std::to_string(decNum(q, "fs", 9))) + ". Через несколько секунд нажми «Обновить»\n" + extra;
             }
             return dngReport();
         }
         if (on == "8") { g_espOn = (int)std::min<size_t>(decNum(q, "m", 0), 3); if (g_espOn.load() == 3) matScanAsync(im); if (!P(q, "ro").empty()) g_air.ro = atoi(P(q, "ro").c_str()) ? 1 : 0; g_air.im = im; return g_espOn.load() ? "ESP включён (" + Str(g_espOn.load() == 2 ? "тест" : g_espOn.load() == 3 ? "по матрице камеры" : "цели финдера") + "). Нужны привязки позиции и поворота; поворот: ro=" + std::to_string(g_air.ro) + "\n" : "ESP выключен\n"; }
-        if (on == "3") return (g_air.info.empty() ? Str("scaffold/air: нет данных\n") : g_air.info) + (g_dst.info.empty() ? Str("слом: нет данных\n") : g_dst.info);
+        if (on == "3") return (g_air.info.empty() ? Str("scaffold/air: нет данных\n") : g_air.info);
         if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
-        if (on == "0") { g_air.scaf = 0; g_air.fbN = 0; g_dng.on = 0; g_dst.nk = 0; g_dst.dd = 0; g_dst.tn = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
+        if (on == "0") { g_air.scaf = 0; g_air.fbN = 0; if (!g_dng.on.load() && !g_au.on.load()) for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
         size_t fs = decNum(q, "fs", 9), bs = decNum(q, "bs", 7);
         g_air.im = im; if (!P(q, "br").empty()) g_air.bridge = P(q, "br") == "1" ? 1 : 0; g_air.rad = (int)std::min<size_t>(decNum(q, "rad", 0), 2); g_air.eyeCm = (int)decNum(q, "eye", 162); g_air.ro = (int)decNum(q, "ro", 0); { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; } g_air.have = false;
         Str why; uintptr_t fo = findGameModeSlot(im, (int)fs, why); if (!fo) return why;
@@ -5372,7 +5722,15 @@ static Str route(const Str &path, const Params &q) {
         int bi = setup(bo, 13); if (bi < 0) return "не встал хук постановки\n";
         int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
         g_air.bs = bi; g_air.scaf = 1;
+        if (P(q, "gm", "all") != "9") { Str ge = gmaInstall(im); (void)ge; }       // кадры ещё и со всех слотов GameMode
         return "включено: Scaffold. Поставь один блок руками, чтобы игра отдала параметры, дальше ставит сам.\n";
+    }
+    if (path == "autopos") return auRoute(im, q);                  // on=1 запустить (gm=all|9), on=0 стоп, on=2 статус
+    if (path == "gmall") {                                         // все слоты vtable GameMode: on=1 подменить, on=0 вернуть, on=2 отчёт (вызовов в секунду по слотам)
+        Str on = P(q, "on", "2");
+        if (on == "1") { g_air.im = im; Str e = gmaInstall(im); return e.empty() ? "все слоты GameMode включены: " + std::to_string(g_gmaN) + " слотов, записей " + std::to_string(g_gmaPatched.size()) + "\n" : e; }
+        if (on == "0") return gmaRemove();
+        return gmaReport();
     }
     if (path == "gmscan" || path == "gmres") {                     // обзор слотов GameMode: gmscan вешает счётчики на слоты a..b, gmres печатает вызовы за время с прошлого раза и сбрасывает
         static std::vector<std::pair<int, int>> sc;               // слот -> номер хука
