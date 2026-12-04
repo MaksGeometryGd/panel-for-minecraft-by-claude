@@ -1179,6 +1179,9 @@ static void dngFrame(uintptr_t gm) {
     }
     g_dng.res = g_dng.cand; g_dng.scanning = false; g_dng.scans++; g_dng.nextAt = nowMs + 20000;   // раз в 20 с пересканируем
 }
+static bool matCamera(const Img &im, const float p[3], float fy, float R[3][3], float t[3], int &rel, int &fRow, int &fSign, float &pb, float &pa, Str &info);
+static Str matReport();
+static void matScanAsync(const Img &im);
 static std::atomic<int> g_espOn{0};   // 0 выкл, 1 цели финдера, 2 тест (4 метки вокруг)
 static Str espFrame(const Img &im) {
     if (!g_espOn.load()) return "E0\n";
@@ -1192,13 +1195,27 @@ static Str espFrame(const Img &im) {
     float rx = -__builtin_cosf(yaw), ry = 0, rz = -__builtin_sinf(yaw);                  // вправо
     float ux = ry * fz - rz * fyy, uy = rz * fx - rx * fz, uz = rx * fyy - ry * fx;     // вверх = right x forward
     float tv = __builtin_tanf(fv * 0.0174533f * 0.5f);
-    Str o; char t[200]; snprintf(t, sizeof t, "E1 %.4f\n", tv); o += t;
+    Str o; char t[200];
+    float MR[3][3], Mt[3]; int mrel = 0, mfr = 2, mfs = -1; float mpb = 0, mpa = 0; bool useM = false;
+    if (g_espOn.load() == 3) {                                  // камера из найденной в памяти матрицы вида
+        Str inf; useM = matCamera(im, p, fy, MR, Mt, mrel, mfr, mfs, mpb, mpa, inf);
+        if (!useM) return "E0 " + inf;
+        if (mpb > 0.3f && mpb < 6.f) tv = 1.0f / mpb;
+    }
+    snprintf(t, sizeof t, "E1 %.4f\n", tv); o += t;
     struct Tg { float x, y, z; Str name; int n; }; std::vector<Tg> tg;
     if (g_espOn.load() == 2) { tg.push_back({ex, ey, ez + 5, "Ю +z", 1}); tg.push_back({ex, ey, ez - 5, "С -z", 1}); tg.push_back({ex + 5, ey, ez, "В +x", 1}); tg.push_back({ex - 5, ey, ez, "З -x", 1}); tg.push_back({ex, ey - 3, ez, "вниз", 1}); }
     else { std::lock_guard<std::mutex> lk(g_dng.m); const std::vector<DngHit> &src = g_dng.res.empty() ? g_dng.cand : g_dng.res; for (const DngHit &d : src) tg.push_back({d.x + 0.5f, d.y + 0.5f, d.z + 0.5f, g_dng.key, d.n}); }
+    if (g_espOn.load() == 3 && tg.empty()) { tg.push_back({ex, ey, ez + 5, "Ю +z", 1}); tg.push_back({ex, ey, ez - 5, "С -z", 1}); tg.push_back({ex + 5, ey, ez, "В +x", 1}); tg.push_back({ex - 5, ey, ez, "З -x", 1}); }
     for (const Tg &g : tg) {
-        float dx = g.x - ex, dy = g.y - ey, dz = g.z - ez; float z = dx * fx + dy * fyy + dz * fz; if (z < 0.2f) continue;
-        float xc = dx * rx + dy * ry + dz * rz, yc = dx * ux + dy * uy + dz * uz; float dist = __builtin_sqrtf(dx * dx + dy * dy + dz * dz);
+        float dx = g.x - ex, dy = g.y - ey, dz = g.z - ez; float z = dx * fx + dy * fyy + dz * fz; if (!useM && z < 0.2f) continue;
+        float xc = dx * rx + dy * ry + dz * rz, yc = dx * ux + dy * uy + dz * uz;
+        if (useM) {
+            float w3[3] = {mrel ? dx : g.x, mrel ? dy : g.y, mrel ? dz : g.z}, c3[3];
+            for (int k = 0; k < 3; k++) c3[k] = MR[k][0] * w3[0] + MR[k][1] * w3[1] + MR[k][2] * w3[2] + (mrel ? 0.f : Mt[k]);
+            xc = c3[0]; yc = c3[1]; z = mfs * c3[mfr]; if (z < 0.2f) continue;
+            if (mfr == 1) { yc = c3[2]; }
+        } float dist = __builtin_sqrtf(dx * dx + dy * dy + dz * dz);
         snprintf(t, sizeof t, "%.4f %.4f %.3f %.0f %d %s\n", xc / (z * tv), yc / (z * tv), z, dist, g.n, g.name.c_str()); o += t;
     }
     return o;
@@ -1932,6 +1949,105 @@ static std::vector<MapR> memMaps(bool all) {
     fclose(f);
     return v;
 }
+
+#ifdef MGG_HAS_DOBBY
+// ---- авто-поиск матрицы вида в куче: блок 4x4 float с ортонормированным 3x3 и (0,0,0,1) в строке/столбце переноса; проверка по позиции игрока (R*p + t = 0)
+//      и по повороту камеры; плюс отпечаток проекционной матрицы (даёт точный FOV и пропорции)
+struct MatState { std::mutex m; uintptr_t addr = 0; int rel = 0, fRow = 2, fSign = -1, lay = 0; float pb = 0, pa = 0; Str info; std::atomic<int> busy{0}; long long lastTry = 0; int nc = 0, np = 0; };
+static MatState g_mat;
+static bool matBlock(const float *m, const float p[3], float fy, const float f3[2][3], int roTry, float R[3][3], float t[3], int &lay, int &rel, int &fRow, int &fSign, double &score) {
+    uint32_t w15; memcpy(&w15, m + 15, 4); if (w15 != 0x3F800000u) return false;
+    for (int i = 0; i < 16; i++) if (!(m[i] == m[i]) || m[i] > 1e7f || m[i] < -1e7f) return false;
+    auto z = [&](int i) { return __builtin_fabsf(m[i]) < 1e-5f; };
+    int L = 0; if (z(12) && z(13) && z(14)) L = 1; else if (z(3) && z(7) && z(11)) L = 2; else return false;
+    float a[3][3]; for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) a[r][c] = m[r * 4 + c];   // как лежит в памяти
+    for (int r = 0; r < 3; r++) { float l = a[r][0] * a[r][0] + a[r][1] * a[r][1] + a[r][2] * a[r][2]; if (__builtin_fabsf(l - 1.f) > 2e-3f) return false; }
+    for (int r = 0; r < 3; r++) for (int c = r + 1; c < 3; c++) if (__builtin_fabsf(a[r][0] * a[c][0] + a[r][1] * a[c][1] + a[r][2] * a[c][2]) > 2e-3f) return false;
+    if (__builtin_fabsf(a[0][0] - 1.f) < 1e-4f && __builtin_fabsf(a[1][1] - 1.f) < 1e-4f && __builtin_fabsf(a[2][2] - 1.f) < 1e-4f) return false;   // единичная
+    // L=1: строки памяти = строки R, перенос в m[3],m[7],m[11]; L=2: столбцы памяти = столбцы R (R[r][c] = m[c*4+r]), перенос в m[12..14]
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) R[r][c] = L == 1 ? m[r * 4 + c] : m[c * 4 + r];
+    if (L == 1) { t[0] = m[3]; t[1] = m[7]; t[2] = m[11]; } else { t[0] = m[12]; t[1] = m[13]; t[2] = m[14]; }
+    double best = 1e9; const float ys[3] = {p[1], fy, fy + 1.62f};
+    for (int k = 0; k < 3; k++) { double e = 0; for (int r = 0; r < 3; r++) { double v = R[r][0] * p[0] + R[r][1] * ys[k] + R[r][2] * p[2] + t[r]; e += v * v; } e = sqrt(e); if (e < best) best = e; }
+    double tn = sqrt((double)t[0] * t[0] + (double)t[1] * t[1] + (double)t[2] * t[2]);
+    rel = tn < 1e-3 ? 1 : 0; lay = L; fRow = 2; fSign = -1; score = 1e9;
+    if (best < 0.6) score = best;                                  // абсолютная матрица вида: согласована с позицией
+    // совпадение направления взгляда с предсказанием из p_rot (для обоих порядков углов)
+    if (roTry >= 0) {
+        for (int r = 0; r < 3; r++) {
+            double d = R[r][0] * f3[roTry][0] + R[r][1] * f3[roTry][1] + R[r][2] * f3[roTry][2];
+            if (__builtin_fabs(d) > 0.99) { fRow = r; fSign = d > 0 ? 1 : -1; if (rel) score = std::min(score, 0.5 + (1.0 - __builtin_fabs(d))); }
+        }
+    }
+    return score < 1e8;
+}
+static void matScan(Img im) {
+    float p[3]; float r[2]; bool hp = wPlayerPos(im, p), hr = wPlayerRot(im, r);
+    if (!hp) { std::lock_guard<std::mutex> lk(g_mat.m); g_mat.info = "нет позиции игрока (p_pos)\n"; g_mat.busy = 0; return; }
+    float fy; { float pp[3] = {p[0], p[1], p[2]}; float fr = pp[1] - __builtin_floorf(pp[1]); bool isEye = g_air.eyeCm == 162 ? (fr >= 0.45f && fr <= 0.8f) : g_air.eyeCm == 1; fy = pp[1] - (isEye ? 1.62f : 0.f); }
+    float f3[2][3] = {{0, 0, 1}, {0, 0, 1}}; int roTry = -1;
+    if (hr) {
+        for (int ro = 0; ro < 2; ro++) {
+            float pitch = (ro ? r[1] : r[0]) * 0.0174533f, yaw = (ro ? r[0] : r[1]) * 0.0174533f;
+            f3[ro][0] = -__builtin_sinf(yaw) * __builtin_cosf(pitch); f3[ro][1] = -__builtin_sinf(pitch); f3[ro][2] = __builtin_cosf(yaw) * __builtin_cosf(pitch);
+        }
+        roTry = g_air.ro ? 1 : 0;
+    }
+    float fovv = 0; wFov(im, fovv); float tbWant = (fovv > 20.f && fovv < 160.f) ? 1.0f / __builtin_tanf(fovv * 0.0174533f * 0.5f) : 0.f;
+    std::vector<MapR> regs = memMaps(false); std::vector<uint8_t> buf(1 << 20);
+    struct Cd { uintptr_t a; double sc; int lay, rel; }; std::vector<Cd> cd; float pb = 0, pa = 0; double pbest = 1e9; int np = 0;
+    for (const MapR &mr : regs) {
+        for (uintptr_t a = mr.s; a < mr.e;) {
+            size_t len = std::min<size_t>(buf.size(), mr.e - a);
+            if (!guarded(buf.data(), (const void *)a, len)) { a += 4096; continue; }
+            size_t lim = len >= 64 ? len - 64 : 0;
+            for (size_t i = 0; i <= lim; i += 4) {
+                const float *m = (const float *)(buf.data() + i);
+                uint32_t w15; memcpy(&w15, m + 15, 4);
+                if (w15 == 0x3F800000u) {
+                    float R[3][3], t[3]; int lay, rel, fr, fs; double sc;
+                    if (matBlock(m, p, fy, f3, roTry, R, t, lay, rel, fr, fs, sc) && cd.size() < 400) cd.push_back({a + i, sc, lay, rel});
+                } else if (w15 == 0) {                              // проекция: m0,m5 != 0, нули на местах, ±1 в m11 или m14
+                    auto z0 = [&](int k) { return m[k] == 0.f; };
+                    if (z0(1) && z0(2) && z0(3) && z0(4) && z0(6) && z0(7) && z0(8) && z0(9) && z0(12) && z0(13) && m[0] > 0.2f && m[5] > 0.3f && m[5] < 6.f && m[0] < m[5] && m[5] / m[0] < 3.3f) {
+                        bool e = (__builtin_fabsf(m[11]) == 1.f && m[14] != 0.f && __builtin_fabsf(m[14]) < 1e5f) || (__builtin_fabsf(m[14]) == 1.f && m[11] != 0.f && __builtin_fabsf(m[11]) < 1e5f);
+                        if (e) { np++; double d = tbWant > 0 ? __builtin_fabs(m[5] - tbWant) / tbWant : 0.0; if (d < pbest && (tbWant <= 0 || d < 0.1)) { pbest = d; pb = m[5]; pa = m[0]; } }
+                    }
+                }
+            }
+            a += len >= 64 ? len - 64 : len;
+            if (len < buf.size()) break;
+        }
+    }
+    std::sort(cd.begin(), cd.end(), [](const Cd &x, const Cd &y) { return x.sc < y.sc; });
+    std::lock_guard<std::mutex> lk(g_mat.m);
+    g_mat.nc = (int)cd.size(); g_mat.np = np; g_mat.pb = pb; g_mat.pa = pa;
+    char t2[200]; Str o = "матрица вида: кандидатов " + std::to_string(cd.size()) + (hr ? "" : " (поворот не привязан: проверка только по позиции)") + ", проекций " + std::to_string(np) + (pb > 0 ? ", FOV из проекции ок" : "") + "\n";
+    for (size_t k = 0; k < cd.size() && k < 5; k++) { snprintf(t2, sizeof t2, "  %s  оценка %.3f  %s  %s\n", hx(cd[k].a).c_str(), cd[k].sc, cd[k].lay == 1 ? "строки" : "столбцы", cd[k].rel ? "относительно камеры" : "абсолютная"); o += t2; }
+    if (!cd.empty()) { g_mat.addr = cd[0].a; g_mat.lay = cd[0].lay; g_mat.rel = cd[0].rel; } else g_mat.addr = 0;
+    g_mat.info = o; g_mat.busy = 0;
+}
+static void matScanAsync(const Img &im) {
+    long long now = (long long)time(nullptr);
+    if (g_mat.busy.exchange(1)) return;
+    g_mat.lastTry = now; Img c = im;
+    std::thread([c]() { matScan(c); }).detach();
+}
+static bool matCamera(const Img &im, const float p[3], float fy, float R[3][3], float t[3], int &rel, int &fRow, int &fSign, float &pb, float &pa, Str &info) {
+    uintptr_t a; { std::lock_guard<std::mutex> lk(g_mat.m); a = g_mat.addr; pb = g_mat.pb; pa = g_mat.pa; info = g_mat.info.empty() ? Str("ищу матрицу камеры…\n") : g_mat.info; }
+    long long now = (long long)time(nullptr);
+    float m[16];
+    if (a && guarded(m, (const void *)a, 64)) {
+        float f3[2][3] = {{0, 0, 1}, {0, 0, 1}}; float r2[2]; int roTry = -1;
+        if (wPlayerRot(im, r2)) { for (int ro = 0; ro < 2; ro++) { float pitch = (ro ? r2[1] : r2[0]) * 0.0174533f, yaw = (ro ? r2[0] : r2[1]) * 0.0174533f; f3[ro][0] = -__builtin_sinf(yaw) * __builtin_cosf(pitch); f3[ro][1] = -__builtin_sinf(pitch); f3[ro][2] = __builtin_cosf(yaw) * __builtin_cosf(pitch); } roTry = g_air.ro ? 1 : 0; }
+        int lay; double sc;
+        if (matBlock(m, p, fy, f3, roTry, R, t, lay, rel, fRow, fSign, sc)) return true;
+    }
+    if (now - g_mat.lastTry >= 3) matScanAsync(im);          // адрес устарел: ищем заново (раз в 3 с)
+    return false;
+}
+static Str matReport() { std::lock_guard<std::mutex> lk(g_mat.m); return g_mat.info.empty() ? Str("поиск матрицы не запускался (ESP -> «Матрица»)\n") : g_mat.info + (g_mat.busy.load() ? "идёт поиск…\n" : ""); }
+#endif
 
 
 static std::vector<unsigned long long> g_prev;
@@ -3849,7 +3965,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <button class=s onclick="call('scaf',{on:3})">Инфо (что считает Scaffold / слом)</button></div>
 <div class=card><h3>Финдер (данжи / руды)</h3>
 <div class=zr><b>ищем</b><select id=dfk><option value=spawner>спаунеры (данжи)</option><option value=diamond>алмазы</option><option value=debris>древние обломки</option><option value=chest>сундуки</option><option value=emerald>изумруды</option></select><b>радиус</b><select id=dfr><option>32</option><option selected>48</option><option>64</option><option>96</option></select></div>
-<div class=zr><b>ESP</b><button class=s onclick="call('scaf',{on:8,m:1})">Цели</button><button class=s onclick="call('scaf',{on:8,m:2})">Тест</button><button class=s onclick="call('scaf',{on:8,m:0})">Выкл</button><select id=esro><option value=0>ro 0</option><option value=1>ro 1</option></select><button class=s onclick="call('scaf',{on:8,m:2,ro:v('esro')})">ro</button></div>
+<div class=zr><b>ESP</b><button class=s onclick="call('scaf',{on:8,m:1})">Цели</button><button class=s onclick="call('scaf',{on:8,m:2})">Тест</button><button class=s onclick="call('scaf',{on:8,m:3})">Матрица</button><button class=s onclick="call('matrep',{})">Что нашла</button><button class=s onclick="call('scaf',{on:8,m:0})">Выкл</button><select id=esro><option value=0>ro 0</option><option value=1>ro 1</option></select><button class=s onclick="call('scaf',{on:8,m:2,ro:v('esro')})">ro</button></div>
 <div class=zr><button class=s onclick="call('scaf',{on:7,k:v('dfk'),r:v('dfr')})">Вкл</button><button class=s onclick="call('scaf',{on:7})">Список</button><button class=s onclick="call('scaf',{on:7,r:0})">Выкл</button></div></div>
 <div class=card><h3>Слоты GameMode</h3>
 <div class=zr><b>класс</b><select id=vtc><option>GameMode</option><option>LocalPlayer</option><option>Player</option><option>Mob</option><option>Actor</option></select><b>слоты</b><input id=vta value=0 style="width:44px"><b>..</b><input id=vtb value=14 style="width:44px"></div>
@@ -5241,7 +5357,7 @@ static Str route(const Str &path, const Params &q) {
             }
             return dngReport();
         }
-        if (on == "8") { g_espOn = (int)std::min<size_t>(decNum(q, "m", 0), 2); if (!P(q, "ro").empty()) g_air.ro = atoi(P(q, "ro").c_str()) ? 1 : 0; g_air.im = im; return g_espOn.load() ? "ESP включён (" + Str(g_espOn.load() == 2 ? "тест" : "цели финдера") + "). Нужны привязки позиции и поворота; поворот: ro=" + std::to_string(g_air.ro) + "\n" : "ESP выключен\n"; }
+        if (on == "8") { g_espOn = (int)std::min<size_t>(decNum(q, "m", 0), 3); if (g_espOn.load() == 3) matScanAsync(im); if (!P(q, "ro").empty()) g_air.ro = atoi(P(q, "ro").c_str()) ? 1 : 0; g_air.im = im; return g_espOn.load() ? "ESP включён (" + Str(g_espOn.load() == 2 ? "тест" : g_espOn.load() == 3 ? "по матрице камеры" : "цели финдера") + "). Нужны привязки позиции и поворота; поворот: ro=" + std::to_string(g_air.ro) + "\n" : "ESP выключен\n"; }
         if (on == "3") return (g_air.info.empty() ? Str("scaffold/air: нет данных\n") : g_air.info) + (g_dst.info.empty() ? Str("слом: нет данных\n") : g_dst.info);
         if (on == "4") { Str yv = P(q, "yo", "0"); g_air.yo = atoi(yv.c_str()); if (g_air.yo < -3) g_air.yo = -3; if (g_air.yo > 3) g_air.yo = 3; return "сдвиг по высоте: " + std::to_string(g_air.yo) + "\n"; }
         if (on == "0") { g_air.scaf = 0; g_air.fbN = 0; g_dng.on = 0; g_dst.nk = 0; g_dst.dd = 0; g_dst.tn = 0; for (int i = 0; i < 16; i++) if (g_slots[i].used && g_slots[i].mode == 12) g_slots[i].mode = 0; return "выключено: Scaffold\n"; }
@@ -5356,6 +5472,7 @@ static Str route(const Str &path, const Params &q) {
         return Str("включено: Vein miner ") + (g_vein.mode == 2 ? "Global (всё дерево)" : "Local R" + std::to_string(g_vein.R)) + " (хук destroyBlock #" + std::to_string(ds) + ")" + ". Деревья определяются по имени блока; «Запомнить дерево» нужно, только если имя не распозналось\n";
     }
     if (path == "esp") { Img im2 = im; return espFrame(im2); }
+    if (path == "matrep") return matReport();
     if (path == "gmslots") return gmSlots(im, decNum(q, "n", 40));
     if (path == "vtdump") return clsDump(im, P(q, "c", "LocalPlayer"), decNum(q, "from", 0), decNum(q, "n", 60));
     if (path == "prelist") return preList();
@@ -5374,7 +5491,7 @@ static Str route(const Str &path, const Params &q) {
         return "режим обновлён\n";
     }
 #else
-    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "gmscan" || path == "gmres" || path == "esp" || path == "vtdump" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
+    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "gmscan" || path == "gmres" || path == "esp" || path == "matrep" || path == "vtdump" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
         return "эта сборка без Dobby: хуки недоступны (поиск, xref, hex и патчи работают)\n";
 #endif
     return "неизвестный маршрут\n";
