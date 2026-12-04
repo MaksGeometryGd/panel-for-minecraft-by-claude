@@ -60,6 +60,7 @@ public final class Overlay {
     private static TextView button;
     private static LinearLayout panel;
     private static WebView web;
+    private static View esp;
 
     // запомненные положения (px от левого верхнего угла) и настройки окна
     private static int bx = -1, by = -1, pnx = -1, pny = -1;
@@ -97,6 +98,9 @@ public final class Overlay {
     private static void detach() {
         remove(panel);
         remove(button);
+        if (esp instanceof EspView) ((EspView) esp).stop();
+        remove(esp);
+        esp = null;
         try {
             if (web != null) web.destroy();
         } catch (Throwable ignored) {
@@ -110,6 +114,14 @@ public final class Overlay {
         if (cur != a) {
             detach();
             cur = a;
+        }
+        if (esp == null || !esp.isAttachedToWindow()) {
+            if (esp instanceof EspView) ((EspView) esp).stop();
+            remove(esp);
+            esp = new EspView(a);
+            a.addContentView(esp, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            if (panel != null) panel.bringToFront();
+            if (button != null) button.bringToFront();
         }
         if (button == null) button = makeButton(a);
         if (!button.isAttachedToWindow()) {
@@ -370,6 +382,102 @@ public final class Overlay {
         a.addContentView(p, new FrameLayout.LayoutParams(dp(a, 300), dp(a, 300)));
         w.loadUrl("https://" + HOST + "/?t=" + TOKEN);
         if (button != null) button.bringToFront();
+    }
+
+
+    /** Тестовый ESP: раз в ~70 мс берёт у панели координаты целей уже в пространстве камеры и рисует рамки поверх игры. */
+    private static final class EspView extends View {
+        private volatile String data = "E0";
+        private final Paint pt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint tx = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private volatile boolean run = true;
+
+        EspView(Activity a) {
+            super(a);
+            setClickable(false);
+            setFocusable(false);
+            pt.setStyle(Paint.Style.STROKE);
+            pt.setStrokeWidth(3f);
+            pt.setColor(0xFF00FF66);
+            tx.setColor(0xFFFFFFFF);
+            tx.setTextSize(dp(a, 11));
+            tx.setShadowLayer(3f, 0, 0, 0xFF000000);
+            Thread th = new Thread(new Runnable() {
+                public void run() {
+                    while (run) {
+                        String r = poll();
+                        boolean on = r != null && r.startsWith("E1");
+                        data = r == null ? "E0" : r;
+                        postInvalidate();
+                        try {
+                            Thread.sleep(on ? 70 : 1000);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                }
+            });
+            th.setDaemon(true);
+            th.start();
+        }
+
+        void stop() {
+            run = false;
+        }
+
+        private String poll() {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", PORT), 500);
+                s.setSoTimeout(1500);
+                OutputStream o = s.getOutputStream();
+                o.write(("GET /api/esp?t=" + TOKEN + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
+                o.flush();
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                InputStream in = s.getInputStream();
+                int n;
+                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                byte[] all = bo.toByteArray();
+                int idx = indexOf(all, "\r\n\r\n");
+                if (idx < 0) return null;
+                return new String(all, idx + 4, all.length - idx - 4, "UTF-8");
+            } catch (Exception e) {
+                return null;
+            } finally {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            String d = data;
+            if (d == null || !d.startsWith("E1")) return;
+            String[] ls = d.split("\n");
+            float tv;
+            try {
+                tv = Float.parseFloat(ls[0].substring(3).trim());
+            } catch (Exception e) {
+                return;
+            }
+            float w = getWidth(), h = getHeight(), asp = w / h;
+            for (int i = 1; i < ls.length; i++) {
+                String[] f = ls[i].split(" ", 6);
+                if (f.length < 6) continue;
+                try {
+                    float u = Float.parseFloat(f[0]), v = Float.parseFloat(f[1]), z = Float.parseFloat(f[2]);
+                    float sx = w / 2f * (1f + u / asp), sy = h / 2f * (1f - v);
+                    float half = Math.max(8f, h / 2f / (z * tv) * 0.5f);
+                    if (half > h) half = h;
+                    c.drawRect(sx - half, sy - half, sx + half, sy + half, pt);
+                    c.drawText(f[5] + " " + f[3] + "м" + (f[4].equals("1") ? "" : " x" + f[4]), sx - half, sy - half - 6f, tx);
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     /** Мост для кнопки «Скопировать результат» (в WebView navigator.clipboard может не работать). */
