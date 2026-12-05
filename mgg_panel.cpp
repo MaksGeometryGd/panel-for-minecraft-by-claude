@@ -1093,7 +1093,7 @@ struct DngHit { int x, y, z, n, k; };
 static void autoFrame(uintptr_t gm);   // авто-поиск позиции и камеры (определён ниже)
 struct DngCfg {
     std::atomic<int> on{0}; std::mutex m; Str key = "spawner"; std::vector<Str> keys{"spawner"}; int R = 48, yLo = -64, yHi = 64;
-    std::unordered_map<uintptr_t, char> isT; Str keyCached;
+    std::unordered_map<uintptr_t, char> isT; std::unordered_map<uintptr_t, uint32_t> tcnt; Str keyCached;
     int ox = 0, oy = 0, oz = 0; long long cur = 0, total = 0; bool scanning = false; long long nextAt = 0;
     std::vector<DngHit> cand, res; int px = 0, py = 0, pz = 0; long long scans = 0; Str err; uint32_t cells = 0, loaded = 0;
 };
@@ -1110,6 +1110,15 @@ static int dngMatch(uintptr_t b, const std::vector<Str> &keys) {      // инд�
     }
     return -1;
 }
+static Str dngName(uintptr_t b) {                                       // имя блока для диагностики (minecraft:... если есть)
+    Str first;
+    for (int i = 0; i < 0x80; i += 4) {
+        uintptr_t pp = 0; uint8_t pr[4];
+        if (!guarded(&pp, (const void *)(b + i), 4) || pp < 0x10000 || pp == b || !guarded(pr, (const void *)pp, 4)) continue;
+        for (int j = 0; j < 0x300; j += 4) { Str nm; if (!veinRdStr(pp + j, nm)) continue; if (nm.find("minecraft:") == 0) return nm.substr(10); if (first.empty()) first = nm; }
+    }
+    return first.empty() ? Str("?") : first;
+}
 static long long dngNs() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec; }
 static void dngFrame(uintptr_t gm) {
     if (!g_dng.on.load()) return;
@@ -1120,7 +1129,7 @@ static void dngFrame(uintptr_t gm) {
         float p[3]; if (!wPlayerPos(g_air.im, p)) { g_dng.err = "позиция игрока не привязана (Mem -> Мастер -> Позиция)\n"; return; }
         g_dng.ox = (int)__builtin_floorf(p[0]); g_dng.oz = (int)__builtin_floorf(p[2]); g_dng.oy = (int)__builtin_floorf(p[1]);
         g_dng.px = g_dng.ox; g_dng.py = g_dng.oy; g_dng.pz = g_dng.oz;
-        int w = 2 * g_dng.R + 1; g_dng.total = (long long)w * w * (g_dng.yHi - g_dng.yLo + 1); g_dng.cur = 0; g_dng.cand.clear(); g_dng.cells = g_dng.loaded = 0;
+        int w = 2 * g_dng.R + 1; g_dng.total = (long long)w * w * (g_dng.yHi - g_dng.yLo + 1); g_dng.cur = 0; g_dng.cand.clear(); g_dng.cells = g_dng.loaded = 0; g_dng.tcnt.clear();
         if (g_dng.keyCached != g_dng.key) { g_dng.isT.clear(); g_dng.keyCached = g_dng.key; }
         g_dng.scanning = true; g_dng.err.clear();
     }
@@ -1132,7 +1141,7 @@ static void dngFrame(uintptr_t gm) {
             long long c = g_dng.cur; int y = g_dng.yLo + (int)(c % h); c /= h; int z = g_dng.oz - g_dng.R + (int)(c % w); int x = g_dng.ox - g_dng.R + (int)(c / w);
             int pos[3] = {x, y, z}; uintptr_t b = veinBlockAt(reg, pos); g_dng.cells++;
             if (!b) continue;
-            g_dng.loaded++;
+            g_dng.loaded++; g_dng.tcnt[b]++;
             auto it = g_dng.isT.find(b); char f;
             if (it == g_dng.isT.end()) { f = (char)(dngMatch(b, g_dng.keys) + 1); g_dng.isT[b] = f; } else f = it->second;
             if (!f) continue;
@@ -1191,6 +1200,9 @@ static Str dngReport() {
     if (g_dng.scanning && g_dng.total) o += "идёт скан: " + std::to_string((int)(100 * g_dng.cur / g_dng.total)) + "%\n";
     if (!g_dng.err.empty()) o += g_dng.err;
     o += "клеток опрошено " + std::to_string(g_dng.cells) + ", загружено " + std::to_string(g_dng.loaded) + ", типов блоков " + std::to_string(g_dng.isT.size()) + "\n";
+    { std::vector<std::pair<uint32_t, uintptr_t>> tv; for (auto &e : g_dng.tcnt) tv.push_back({e.second, e.first});
+      std::sort(tv.begin(), tv.end(), [](const std::pair<uint32_t, uintptr_t> &a, const std::pair<uint32_t, uintptr_t> &b) { return a.first > b.first; });
+      if (!tv.empty()) { o += "типы блоков:"; for (size_t i = 0; i < tv.size() && i < 8; i++) o += " " + dngName(tv[i].second) + "×" + std::to_string(tv[i].first); o += "\n"; } }
     std::vector<DngHit> r = g_dng.scanning && !g_dng.cand.empty() ? g_dng.cand : g_dng.res; int px = g_dng.px, pz = g_dng.pz, py = g_dng.py;
     std::sort(r.begin(), r.end(), [&](const DngHit &a, const DngHit &b) { long long da = (long long)(a.x - px) * (a.x - px) + (long long)(a.y - py) * (a.y - py) + (long long)(a.z - pz) * (a.z - pz), db = (long long)(b.x - px) * (b.x - px) + (long long)(b.y - py) * (b.y - py) + (long long)(b.z - pz) * (b.z - pz); return da < db; });
     if (r.empty()) o += "пока ничего не найдено (грузятся только чанки в радиусе прорисовки)\n";
@@ -1954,6 +1966,7 @@ static bool matBlock(const float *m, const float p[3], float fy, const float f3[
 static void matScan(Img im) {
     long long tStart = airNow();
     float p[3]; float r[2]; bool hp = wPlayerPos(im, p), hr = wPlayerRot(im, r);
+    for (int w = 0; w < 24 && !hp; w++) { usleep(500000); hp = wPlayerPos(im, p); hr = wPlayerRot(im, r); }   // авто-поиск мог ещё не успеть: ждём до 12 с
     if (!hp) { std::lock_guard<std::mutex> lk(g_mat.m); g_mat.info = "нет позиции игрока (запусти «Авто-поиск» в Финдере)\n"; g_mat.busy = 0; return; }
     auto predict = [&](const float rr[2], float f3[2][3]) {
         for (int ro = 0; ro < 2; ro++) {
