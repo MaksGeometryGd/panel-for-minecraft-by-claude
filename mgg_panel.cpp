@@ -3016,10 +3016,34 @@ static Str camReport() {
 
 #ifdef MGG_HAS_DOBBY
 // ---- ESP: общие данные целей (финдер) + вывод в Java-вью (запасной путь) + рисование ImGui прямо в кадре игры
-struct EspStyle { uint32_t col[6]; float th; int fill, tracers, labels, maxd; };
-static EspStyle g_es = {{0x00FF78, 0xFFC828, 0x50C8FF, 0xFF5A5A, 0xC878FF, 0xFFFFFF}, 2.f, 0, 1, 1, 0};
+struct EspStyle { uint32_t col[8]; float th; int fill, tracers, labels, maxd, lang; };      // lang: 0 English, 1 Русский (если в системе нашёлся шрифт с кириллицей)
+static EspStyle g_es = {{0x00FF78, 0xFFC828, 0x50C8FF, 0xFF5A5A, 0xC878FF, 0xFFFFFF, 0xFF8C00, 0xA0FF00}, 2.f, 0, 1, 1, 0, 1};
+static std::atomic<int> g_fontCyr{0};
+struct EspName { const char *key, *en, *ru; };
+static const EspName kEspNames[] = {                             // заготовки; для своих имён подпись остаётся как введено
+    {"spawner", "Spawner", "Спавнер"}, {"trial_spawner", "Trial spawner", "Испытательный спавнер"}, {"chest", "Chest", "Сундук"}, {"trapped_chest", "Trapped chest", "Сундук-ловушка"},
+    {"ender_chest", "Ender chest", "Сундук Края"}, {"barrel", "Barrel", "Бочка"}, {"shulker_box", "Shulker box", "Шалкер"}, {"end_portal_frame", "End portal frame", "Рамка портала Края"},
+    {"enchanting_table", "Enchanting table", "Стол зачарования"}, {"bookshelf", "Bookshelf", "Книжная полка"}, {"beacon", "Beacon", "Маяк"}, {"anvil", "Anvil", "Наковальня"},
+    {"furnace", "Furnace", "Печь"}, {"tnt", "TNT", "Динамит"}, {"obsidian", "Obsidian", "Обсидиан"}, {"crying_obsidian", "Crying obsidian", "Плачущий обсидиан"},
+    {"glowstone", "Glowstone", "Светокамень"}, {"lava", "Lava", "Лава"}, {"command_block", "Command block", "Командный блок"}, {"bedrock", "Bedrock", "Бедрок"},
+    {"coal_ore", "Coal ore", "Угольная руда"}, {"iron_ore", "Iron ore", "Железная руда"}, {"copper_ore", "Copper ore", "Медная руда"}, {"gold_ore", "Gold ore", "Золотая руда"},
+    {"redstone_ore", "Redstone ore", "Руда редстоуна"}, {"lapis_ore", "Lapis ore", "Лазуритовая руда"}, {"diamond_ore", "Diamond ore", "Алмазная руда"}, {"emerald_ore", "Emerald ore", "Изумрудная руда"},
+    {"quartz_ore", "Quartz ore", "Кварцевая руда"}, {"nether_gold_ore", "Nether gold ore", "Незер. золотая руда"}, {"ancient_debris", "Ancient debris", "Древние обломки"},
+    {"diamond", "Diamond", "Алмазная руда"}, {"emerald", "Emerald", "Изумрудная руда"}, {"gold", "Gold", "Золото"}, {"iron", "Iron", "Железо"}, {"redstone", "Redstone", "Редстоун"},
+    {"lapis", "Lapis", "Лазурит"}, {"debris", "Ancient debris", "Древние обломки"}, {"netherite_block", "Netherite block", "Незеритовый блок"}, {"netherite", "Netherite", "Незерит"},
+    {"diamond_block", "Diamond block", "Алмазный блок"}, {"gold_block", "Gold block", "Золотой блок"}, {"iron_block", "Iron block", "Железный блок"}, {"emerald_block", "Emerald block", "Изумрудный блок"},
+    {"amethyst_cluster", "Amethyst cluster", "Аметистовая друза"}, {"budding_amethyst", "Budding amethyst", "Растущий аметист"}, {"sculk_shrieker", "Sculk shrieker", "Скалковый крикун"},
+    {"sculk", "Sculk", "Скалк"}, {"reinforced_deepslate", "Reinforced deepslate", "Укреплённый сланец"}, {"suspicious_sand", "Suspicious sand", "Подозрительный песок"},
+    {"suspicious_gravel", "Suspicious gravel", "Подозрительный гравий"}, {"decorated_pot", "Decorated pot", "Украшенный горшок"}, {"mossy_cobblestone", "Mossy cobblestone", "Мшистый булыжник"},
+    {"glass", "Glass", "Стекло"}, {"web", "Cobweb", "Паутина"},
+};
+static Str espDisp(const Str &key, bool ru) {
+    for (const EspName &n : kEspNames) if (key == n.key) return ru ? n.ru : n.en;
+    return key;
+}
 static Str espStyleRoute(const Params &q) {
-    for (int i = 0; i < 6; i++) { Str k = "c" + std::to_string(i), v = P(q, k.c_str()); if (v.size() >= 6) { if (v[0] == '#') v = v.substr(1); g_es.col[i] = (uint32_t)strtoul(v.c_str(), nullptr, 16) & 0xFFFFFF; } }
+    if (P(q, "lang") == "ru") g_es.lang = 1; else if (P(q, "lang") == "en") g_es.lang = 0;
+    for (int i = 0; i < 8; i++) { Str k = "c" + std::to_string(i), v = P(q, k.c_str()); if (v.size() >= 6) { if (v[0] == '#') v = v.substr(1); g_es.col[i] = (uint32_t)strtoul(v.c_str(), nullptr, 16) & 0xFFFFFF; } }
     if (!P(q, "th").empty()) g_es.th = (float)std::min<size_t>(8, std::max<size_t>(1, decNum(q, "th", 2)));
     if (!P(q, "fill").empty()) g_es.fill = (int)std::min<size_t>(80, decNum(q, "fill", 0));
     if (!P(q, "tr").empty()) g_es.tracers = P(q, "tr") == "1";
@@ -3082,16 +3106,19 @@ static void espDraw(int W, int H) {
     int mode = g_espN.load(); if (!mode) return;
     if (!g_imInit) {
         IMGUI_CHECKVERSION(); ImGui::CreateContext(); ImGuiIO &io = ImGui::GetIO(); io.IniFilename = nullptr; io.LogFilename = nullptr;
+        { static const char *fonts[] = {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf", "/system/fonts/NotoSansCyrillic-Regular.ttf", "/system/fonts/SourceSansPro-Regular.ttf", "/system/fonts/Roboto[wdth,wght].ttf"};
+          ImFont *fnt = nullptr; for (const char *fp : fonts) { if (access(fp, R_OK) != 0) continue; fnt = io.Fonts->AddFontFromFileTTF(fp, 20.f, nullptr, io.Fonts->GetGlyphRangesCyrillic()); if (fnt) break; }
+          if (fnt) g_fontCyr = 1; else io.Fonts->AddFontDefault(); }
         if (!ImGui_ImplOpenGL3_Init("#version 300 es")) { g_espNativeOk = 0; g_espN = 0; return; }
         g_imInit = true; g_imLast = airNow(); g_espNativeOk = 1;
     }
     ImGuiIO &io = ImGui::GetIO(); long long now = airNow(); float dt = (now - g_imLast) / 1000.f; g_imLast = now; if (dt < 0.001f) dt = 0.001f; if (dt > 0.1f) dt = 0.1f;
     io.DisplaySize = ImVec2((float)W, (float)H); io.DeltaTime = dt;
-    float fs = (float)H / 520.f; if (fs < 1.2f) fs = 1.2f; if (fs > 3.2f) fs = 3.2f; io.FontGlobalScale = fs;
+    float fs = (float)H / 520.f; if (fs < 1.2f) fs = 1.2f; if (fs > 3.2f) fs = 3.2f; io.FontGlobalScale = fs * (g_fontCyr.load() ? 0.68f : 1.f);
     ImGui_ImplOpenGL3_NewFrame(); ImGui::NewFrame();
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     CamSnap c; bool hc = camSnap(c);
-    unsigned pal[6]; for (int i = 0; i < 6; i++) pal[i] = IM_COL32((g_es.col[i] >> 16) & 255, (g_es.col[i] >> 8) & 255, g_es.col[i] & 255, 255);
+    unsigned pal[8]; for (int i = 0; i < 8; i++) pal[i] = IM_COL32((g_es.col[i] >> 16) & 255, (g_es.col[i] >> 8) & 255, g_es.col[i] & 255, 255);
     int shown = 0, total = 0;
     if (hc) {
         float eye[3]; bool he = espEye(c, eye);
@@ -3100,7 +3127,7 @@ static void espDraw(int W, int H) {
         total = (int)it.size();
         const float th = g_es.th * (fs > 1.5f ? fs / 1.5f : 1.f);
         for (const EspItem &g : it) {
-            unsigned col = pal[(g.k < 0 ? 0 : g.k) % 6];
+            unsigned col = pal[(g.k < 0 ? 0 : g.k) % 8];
             float x0 = g.x, y0 = g.y, z0 = g.z, x1 = g.x + 1, y1 = g.y + 1, z1 = g.z + 1;
             float V[8][3] = {{x0, y0, z0}, {x1, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x0, y0, z1}, {x1, y0, z1}, {x0, y1, z1}, {x1, y1, z1}};
             static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
@@ -3122,7 +3149,8 @@ static void espDraw(int W, int H) {
             if (sx < -50 || sx > W + 50 || sy < -50 || sy > H + 50) continue;
             float dist = he ? __builtin_sqrtf((ctr[0] - eye[0]) * (ctr[0] - eye[0]) + (ctr[1] - 1.2f + 0.5f - eye[1]) * (ctr[1] - 1.2f + 0.5f - eye[1]) + (ctr[2] - eye[2]) * (ctr[2] - eye[2])) : w;
             if (!g_es.labels) { if (g_es.tracers && mode == 1) dl->AddLine(ImVec2(W / 2.f, (float)H), ImVec2(sx, sy), (col & 0x00FFFFFF) | 0x66000000, 1.f); continue; }
-            char t[80]; snprintf(t, sizeof t, "%s %.0fm%s", g.k >= 0 && g.k < (int)keys.size() ? keys[g.k].c_str() : "?", dist, g.n > 1 ? (" x" + std::to_string(g.n)).c_str() : "");
+            const bool ru = g_es.lang == 1 && g_fontCyr.load(); Str nm = g.k >= 0 && g.k < (int)keys.size() ? espDisp(keys[g.k], ru) : Str("?");
+            char t[120]; snprintf(t, sizeof t, "%s %.0f%s%s", nm.c_str(), dist, ru ? "\xD0\xBC" : "m", g.n > 1 ? (" x" + std::to_string(g.n)).c_str() : "");
             ImVec2 ts = ImGui::CalcTextSize(t);
             dl->AddText(ImVec2(sx - ts.x / 2 + 1, sy - ts.y + 1), IM_COL32(0, 0, 0, 220), t); dl->AddText(ImVec2(sx - ts.x / 2, sy - ts.y), col, t);
             if (mode == 1 && g_es.tracers) dl->AddLine(ImVec2(W / 2.f, (float)H), ImVec2((float)((nx * 0.5f + 0.5f) * W), (float)((1.f - (ny * 0.5f + 0.5f)) * H)), (col & 0x00FFFFFF) | 0x66000000, 1.f);
@@ -3251,10 +3279,40 @@ static Str ensureTicks(const Img &im, bool all, size_t fs) {
 // ссылается (3 float подряд = позиция, 2 float подряд = поворот в градусах), несколько секунд следим за ними, пока ты ходишь и крутишь камеру,
 // и берём тех, кто ведёт себя как позиция/поворот. Найденные адреса привязываются как p_pos / p_rot (сигнатура сохраняется в файл).
 // =====================================================================================================================
+// Адрес позиции/поворота задаётся ПУТЁМ от объекта игрока: addr = Player + o2 (o1 < 0) или addr = *(Player + o1) + o2. Такой путь не зависит от соседних
+// значений (сигнатура соседей умирала через 4-5 секунд, пока двигаешься) и остаётся верным в новом мире: меняется Player, смещения те же.
+static std::atomic<uintptr_t> g_auPl{0};
+static std::atomic<int> g_auPOk{0}, g_auPO1{-1}, g_auPO2{0}, g_auROk{0}, g_auRO1{-1}, g_auRO2{0};
+static bool auPathAddr(int ok, int o1, int o2, uintptr_t &a) {
+    uintptr_t pl = g_auPl.load(); if (!ok || pl < 0x10000) return false;
+    if (o1 < 0) { a = pl + (uintptr_t)o2; return true; }
+    uintptr_t q = 0; if (!guarded(&q, (const void *)(pl + (uintptr_t)o1), 4) || q < 0x10000) return false;
+    a = q + (uintptr_t)o2; return true;
+}
+static bool auPosPath(float p[3]) {
+    uintptr_t a; if (!auPathAddr(g_auPOk.load(), g_auPO1.load(), g_auPO2.load(), a) || !guarded(p, (const void *)a, 12)) return false;
+    return p[0] == p[0] && p[1] == p[1] && p[2] == p[2] && fabsf(p[0]) < 3e7f && fabsf(p[2]) < 3e7f && p[1] > -256.f && p[1] < 800.f;
+}
+static bool auRotPath(float r[2]) {
+    uintptr_t a; if (!auPathAddr(g_auROk.load(), g_auRO1.load(), g_auRO2.load(), a) || !guarded(r, (const void *)a, 8)) return false;
+    return r[0] == r[0] && r[1] == r[1] && fabsf(r[0]) <= 361.f && fabsf(r[1]) <= 361.f;
+}
+static Str auPathFile() { return dataDir() + "/mgg_au_path.txt"; }
+static void auPathSave() {
+    FILE *f = fopen(auPathFile().c_str(), "w"); if (!f) return;
+    fprintf(f, "MGGAU1 %d %d %d %d %d\n", g_auPO1.load(), g_auPO2.load(), g_auRO1.load(), g_auRO2.load(), g_air.ro);
+    fclose(f);
+}
+static bool auPathLoad() {
+    FILE *f = fopen(auPathFile().c_str(), "r"); if (!f) return false;
+    int a, b, c, d, ro = 0; int n = fscanf(f, "MGGAU1 %d %d %d %d %d", &a, &b, &c, &d, &ro); fclose(f);
+    if (n < 5 || b < 0 || d < 0 || b > 0x2000 || d > 0x2000) return false;
+    g_auPO1 = a; g_auPO2 = b; g_auRO1 = c; g_auRO2 = d; g_air.ro = ro ? 1 : 0; g_auPOk = 1; g_auROk = 1; return true;
+}
 struct AuPos { int ri; uint32_t off; float lo[3], hi[3], last[3]; float path; bool bad; };
 struct AuRot { int ri; uint32_t off; float lo[2], hi[2], last[2], path[2]; bool bad; };
 struct AuCfg {
-    long long mon = 0; int badCnt = 0;
+    long long mon = 0; int badCnt = 0; std::vector<int> ptrOff; float lastP[3] = {0, 0, 0}; bool hasLast = false;
     std::mutex m; std::atomic<int> on{0}; int phase = 0;                      // 0 стоп, 1 сбор, 2 готово, 3 не вышло
     long long t0 = 0, last = 0; int samples = 0; uintptr_t pl = 0;
     std::vector<uintptr_t> ra; std::vector<size_t> rl; std::vector<std::vector<uint8_t>> cur, okp;
@@ -3275,7 +3333,7 @@ static bool auReadAll() {                                     // перечит�
 static bool auWordsOk(int ri, uint32_t off, int nw) { size_t a = off / 0x40, b = (off + 4 * nw - 1) / 0x40; return b < g_au.okp[ri].size() && g_au.okp[ri][a] && g_au.okp[ri][b]; }
 static void auCollect(uintptr_t pl) {
     g_au.ra.clear(); g_au.rl.clear(); g_au.cur.clear(); g_au.okp.clear(); g_au.pc.clear(); g_au.rc.clear();
-    g_au.ra.push_back(pl); g_au.rl.push_back(0x1800);
+    g_au.ra.push_back(pl); g_au.rl.push_back(0x1800); g_au.ptrOff.clear(); g_au.ptrOff.push_back(-1);
     static uint32_t w[0x400];
     if (guarded(w, (const void *)pl, sizeof w)) {
         std::set<uintptr_t> seen;
@@ -3284,7 +3342,7 @@ static void auCollect(uintptr_t pl) {
             if (segAt(g_au.im, q, 4)) continue;                // указатели в саму библиотеку (vtable, строки) не нужны
             uint8_t t[4]; if (!guarded(t, (const void *)q, 4)) continue;
             if (!seen.insert(q).second) continue;
-            g_au.ra.push_back(q); g_au.rl.push_back(0x300);
+            g_au.ra.push_back(q); g_au.rl.push_back(0x300); g_au.ptrOff.push_back(i * 4);
         }
     }
     g_au.cur.resize(g_au.ra.size()); g_au.okp.resize(g_au.ra.size());
@@ -3377,14 +3435,10 @@ static void auFinish() {                                      // выбор лу
             std::sort(fam.begin(), fam.end(), [](const AuPos *a, const AuPos *b) { return a->last[0] + a->last[2] < b->last[0] + b->last[2]; });
             std::vector<const AuPos *> order; size_t mid = fam.size() / 2;
             for (size_t d = 0; d < fam.size(); d++) { long k = (long)mid + ((d & 1) ? (long)((d + 1) / 2) : -(long)(d / 2)); if (k >= 0 && k < (long)fam.size()) order.push_back(fam[k]); }
-            uintptr_t fallback = 0; Str fbErr; int tried = 0;
-            for (const AuPos *c : order) {
-                if (tried++ >= 8) break;
-                uintptr_t a = g_au.ra[c->ri] + c->off; Str e = auBind(g_au.im, "p_pos", a);
-                if (e.empty()) { g_au.posA = a; g_au.posOk = true; g_auDirPos = 0; fallback = 0; break; }
-                if (!fallback) { fallback = a; fbErr = e; }
-            }
-            if (!g_au.posOk && fallback) { g_auDirPos = fallback; g_au.posA = fallback; g_au.posOk = true; g_au.info = "позиция читается по прямому адресу, без сигнатуры (" + fbErr + ")\n"; }
+            const AuPos *c = !order.empty() ? order[0] : fam[0];
+            uintptr_t a = g_au.ra[c->ri] + c->off;
+            g_auPO1 = c->ri == 0 ? -1 : g_au.ptrOff[c->ri]; g_auPO2 = (int)c->off; g_auPOk = 1;
+            g_au.posA = a; g_au.posOk = true; g_auDirPos = 0;
         }
     }
     // ---- камера (поворот)
@@ -3407,14 +3461,9 @@ static void auFinish() {                                      // выбор лу
         }
         if (!ok.empty()) {
             std::sort(ok.begin(), ok.end(), [](const Pick &a, const Pick &b) { return a.score > b.score; });
-            for (size_t i = 0; i < ok.size() && i < 12; i++) {
-                if (ok[i].score < ok[0].score * 0.85f) break;                           // «сглаженные» копии с запаздыванием не берём
-                uintptr_t a = g_au.ra[ok[i].c->ri] + ok[i].c->off; Str e = auBind(g_au.im, "p_rot", a);
-                if (e.empty() || i + 1 == ok.size() || ok[i + 1].score < ok[0].score * 0.85f) {
-                    if (!e.empty()) g_auDirRot = a; else g_auDirRot = 0;
-                    g_au.rotA = a; g_au.ro = ok[i].ro; g_au.rotOk = true; g_air.ro = ok[i].ro; break;
-                }
-            }
+            const AuRot *c = ok[0].c; uintptr_t a = g_au.ra[c->ri] + c->off;
+            g_auRO1 = c->ri == 0 ? -1 : g_au.ptrOff[c->ri]; g_auRO2 = (int)c->off; g_auROk = 1; g_auDirRot = 0;
+            g_au.rotA = a; g_au.ro = ok[0].ro; g_au.rotOk = true; g_air.ro = ok[0].ro;
         }
     }
 }
@@ -3424,6 +3473,7 @@ static Str auStatusLine() {
     return b;
 }
 static void autoFrame(uintptr_t gm) {
+    { uintptr_t pl0 = 0; if (gm > 0x10000 && guarded(&pl0, (const void *)(gm + 4), 4) && pl0 > 0x10000) g_auPl = pl0; }   // Player* всегда свежий: по нему читаются пути
     if (!g_au.on.load()) return;
     long long now = airNow();
     std::lock_guard<std::mutex> lk(g_au.m);
@@ -3431,17 +3481,22 @@ static void autoFrame(uintptr_t gm) {
     uintptr_t pl = 0;
     if (gm < 0x10000 || !guarded(&pl, (const void *)(gm + 4), 4) || pl < 0x10000) return;    // GameMode+4 = Player*
     if (g_au.phase == 2) {                                         // готово: следим, не сменился ли игрок (новый мир) — тогда ищем заново
-        if (now - g_au.mon >= 500) {                               // привязанные адреса должны ехать за камерой из GL; разошлись надолго — переискать
-            g_au.mon = now; float e[3], pitch, yaw;
-            if (camHasCands()) {
-                bool bad = false; float p3[3], r2[2];
-                if (camAbsEyeAny(e) && g_au.posA && guarded(p3, (const void *)g_au.posA, 12) && (fabsf(p3[0] - e[0]) > 4.f || fabsf(p3[2] - e[2]) > 4.f)) bad = true;
-                if (g_au.rotA && guarded(r2, (const void *)g_au.rotA, 8)) { float pi = g_au.ro ? r2[1] : r2[0], ya = g_au.ro ? r2[0] : r2[1]; if (camRotErr(pi, ya) > 25.f) bad = true; }
-                g_au.badCnt = bad ? g_au.badCnt + 1 : 0;
-                if (g_au.badCnt >= 6) { g_au.badCnt = 0; g_au.phase = 1; g_au.posOk = g_au.rotOk = false; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = now; g_au.info = "привязка разошлась с камерой: ищу заново\n"; return; }
+        if (now - g_au.mon >= 500) {                               // путь должен читаться, давать правдоподобные значения и ехать за камерой из GL
+            g_au.mon = now; bool bad = false; float p3[3], r2[2], e[3];
+            if (!auPosPath(p3) || !auRotPath(r2)) bad = true;
+            else {
+                if (g_au.hasLast && (fabsf(p3[0] - g_au.lastP[0]) > 12.f || fabsf(p3[2] - g_au.lastP[2]) > 12.f)) bad = true;      // прыжок на 12+ блоков за полсекунды: не позиция
+                memcpy(g_au.lastP, p3, 12); g_au.hasLast = true;
+                if (camHasCands()) {
+                    float pi = g_au.ro ? r2[1] : r2[0], ya = g_au.ro ? r2[0] : r2[1];
+                    if (camRotErr(pi, ya) > 25.f) bad = true;
+                    if (camAbsEyeAny(e) && (fabsf(p3[0] - e[0]) > 4.f || fabsf(p3[2] - e[2]) > 4.f)) bad = true;
+                }
             }
+            g_au.badCnt = bad ? g_au.badCnt + 1 : 0;
+            if (g_au.badCnt >= 6) { g_au.badCnt = 0; g_au.phase = 1; g_au.posOk = g_au.rotOk = false; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = now; g_au.hasLast = false; g_au.info = "привязка разошлась с камерой: ищу заново\n"; return; }
         }
-        if (pl != g_au.pl && now - g_au.t0 > 3000) { g_au.phase = 1; g_au.posOk = g_au.rotOk = false; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = now; g_au.info = "игрок сменился (новый мир): ищу заново — походи и покрути камеру\n"; }
+        if (pl != g_au.pl) { g_au.pl = pl; g_au.badCnt = 0; g_au.hasLast = false; }       // новый мир: Player другой, путь тот же — ничего искать не надо
         return;
     }
     if (g_au.phase != 1) return;
@@ -3457,7 +3512,7 @@ static void autoFrame(uintptr_t gm) {
     auUpdate(); auPrune(); g_au.samples++;
     if (g_au.samples >= 6 && g_au.samples % 4 == 0) auFinish();
     if (g_au.posOk && g_au.rotOk) {
-        g_au.phase = 2; g_au.t0 = now;
+        g_au.phase = 2; g_au.t0 = now; auPathSave();
         g_au.info = "готово. " + auStatusLine(); g_au.ra.clear(); g_au.cur.clear(); g_au.okp.clear(); g_au.pc.clear(); g_au.rc.clear();
     } else {
         g_au.info = Str(g_au.posOk ? "позиция есть" : "жду, пока ты пройдёшь несколько шагов") + "; " + (g_au.rotOk ? "камера есть" : "жду, пока ты покрутишь камеру") + "\n" + auStatusLine();
@@ -3471,7 +3526,10 @@ static Str auRoute(const Img &im, const Params &q) {
         bool all = P(q, "gm", "all") != "9"; size_t fs = decNum(q, "fs", 9);
         Str e = ensureTicks(im, all, fs); if (!e.empty()) return e;
         { Str ce = camStart(); if (!ce.empty()) e = "камера из GL не включилась: " + ce; }
-        { std::lock_guard<std::mutex> lk(g_au.m); g_au.im = im; g_au.phase = 1; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = 0; g_au.posOk = g_au.rotOk = false; g_au.matStarted = false; g_au.info = "жду кадр игры…\n"; g_au.on = 1; }
+        { std::lock_guard<std::mutex> lk(g_au.m); g_au.im = im; g_au.phase = 1; g_au.ra.clear(); g_au.samples = 0; g_au.t0 = 0; g_au.posOk = g_au.rotOk = false; g_au.matStarted = false; g_au.info = "жду кадр игры…\n";
+          if (!g_auPOk.load() && P(q, "fresh") != "1" && auPathLoad()) { g_au.phase = 2; g_au.posOk = g_au.rotOk = true; g_au.mon = 0; g_au.badCnt = 0; g_au.t0 = airNow(); g_au.info = "путь позиции/поворота загружен из прошлого запуска (проверяю на лету)\n"; }
+          else if (g_auPOk.load() && P(q, "fresh") != "1") { g_au.phase = 2; g_au.posOk = g_au.rotOk = true; g_au.mon = 0; g_au.badCnt = 0; g_au.t0 = airNow(); }
+          g_au.on = 1; }
         return e + "авто-поиск запущен: позиция и поворот сверяются с камерой из GL (если она включилась — ходить не нужно, иначе пройди несколько шагов и покрути камеру)\n";
     }
     std::lock_guard<std::mutex> lk(g_au.m);
@@ -3482,6 +3540,9 @@ static Str auRoute(const Img &im, const Params &q) {
 #endif
 
 static bool wPlayerPosMem(const Img &im, float p[3]) {
+#ifdef MGG_HAS_DOBBY
+    if (auPosPath(p)) return true;                                       // путь «Player + смещение»: стабильнее сигнатуры
+#endif
     {
         std::lock_guard<std::mutex> lk(g_cm);
         CsSlot *s = csSlot("p_pos"); uintptr_t a = 0;
@@ -3509,6 +3570,9 @@ static bool wFov(const Img &im, float &f) {
     return guarded(&f, (const void *)a, 4);
 }
 static bool wPlayerRotMem(const Img &im, float r[2]) {
+#ifdef MGG_HAS_DOBBY
+    if (auRotPath(r)) return true;
+#endif
     {
         std::lock_guard<std::mutex> lk(g_cm);
         CsSlot *s = csSlot("p_rot"); uintptr_t a = 0;
@@ -4749,12 +4813,19 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class=zr><b>Fast brick</b><select id=fbn><option>2</option><option>4</option><option selected>6</option><option>8</option></select><button class=s onclick="call('scaf',{on:5,fb:v('fbn')})">Вкл</button><button class=s onclick="call('scaf',{on:5,fb:0})">Выкл</button></div></div>
 <div class=card><h3>Финдер</h3>
 <div class=zr><b>цель</b><select id=dfk onchange="dgKey()"><option value=spawner>Данжи (спаунеры)</option><option value="spawner,chest">Данжи + сундуки</option><option value=diamond>Алмазы</option><option value=debris>Древние обломки</option><option value=emerald>Изумруды</option><option value=gold>Золото</option><option value=iron>Железо</option><option value=redstone>Редстоун</option><option value=lapis>Лазурит</option><option value=chest>Сундуки</option><option value="diamond,debris,emerald">Ценные руды</option><option value=custom>Своё…</option></select></div>
+<div class=zr><button class=s onclick="bpOpen()">Выбрать блоки…</button><b>язык</b><select id=efg onchange="esSt()"><option value=ru>Русский</option><option value=en>English</option></select></div>
 <div class=zr id=dfcw style="display:none"><input id=dfc placeholder="имена через запятую: spawner,diamond"></div>
 <div class=zr><b>радиус</b><select id=dfr><option selected>15</option><option>24</option><option>32</option><option>48</option><option>64</option><option>96</option></select><b>Y</b><input id=dfy1 placeholder=авто inputmode=numeric style="width:56px"><b>..</b><input id=dfy2 placeholder=авто inputmode=numeric style="width:56px"><b>раз в</b><select id=dfi><option value=500>0.5 с</option><option value=1000 selected>1 с</option><option value=2000>2 с</option><option value=5000>5 с</option></select></div>
 <div class=zr><b>кадры</b><select id=dfg><option value=all>все слоты GameMode</option><option value=9>только слот 9</option></select></div>
 <div class=zr><button onclick="dgStart()">Старт</button><button class=s onclick="dgStop()">Стоп</button><button class=s onclick="dgList()">Обновить</button></div>
 <div class=zr><b>авто</b><button class=s onclick="dgAuto()">Позиция и камера</button><button class=s onclick="call('autopos',{on:2})">Статус</button><button class=s onclick="call('autopos',{on:0})">Стоп</button></div>
 <div class=zr><b>ESP</b><button class=s onclick="call('scaf',{on:8,m:1})">Цели</button><button class=s onclick="call('scaf',{on:8,m:2})">Тест</button><button class=s onclick="call('scaf',{on:8,m:0})">Выкл</button></div>
+<style>.bpr{display:flex;align-items:center;gap:8px;padding:9px 6px;border-bottom:1px solid #333}.bpr.sel{background:#24402f}.bpr i{opacity:.55;font-size:11px;margin-left:auto}.bpd{width:14px;height:14px;border-radius:3px;flex:none;background:#556}.bpch{display:inline-flex;align-items:center;gap:4px;background:#2a2a2d;border-radius:12px;padding:3px 8px;margin:2px;font-size:12px}.bpch input{width:22px;height:22px;padding:0;border:0;background:none}#bpc button{margin:2px}#bpc button.on{background:#2f6b4a}</style>
+<div id=bp style="display:none;position:fixed;left:4px;right:4px;top:4px;bottom:4px;z-index:60;background:#1c1c1e;border:1px solid #444;border-radius:8px;padding:8px;overflow:auto">
+<div class=zr><b>Выбор блоков для ESP</b><button class=s onclick="bpClose()">Закрыть</button></div>
+<input id=bps oninput="bpRender()" placeholder="Поиск: спавнер, алмаз, chest…" style="width:100%;margin:4px 0">
+<div id=bpc></div><div id=bpsel style="margin:4px 0"></div><div id=bpl></div>
+<div class=zr style="margin-top:8px"><button onclick="bpApply()">Применить и запустить</button></div></div>
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Цвета и вид ESP</summary>
 <div class=zr><b>цвета</b><input type=color id=ec0 value="#00ff78" onchange="esSt()"><input type=color id=ec1 value="#ffc828" onchange="esSt()"><input type=color id=ec2 value="#50c8ff" onchange="esSt()"><input type=color id=ec3 value="#ff5a5a" onchange="esSt()"><input type=color id=ec4 value="#c878ff" onchange="esSt()"><input type=color id=ec5 value="#ffffff" onchange="esSt()"></div>
 <div class=zr><b>линия</b><select id=eth onchange="esSt()"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>6</option></select><b>заливка</b><select id=efl onchange="esSt()"><option value=0>нет</option><option value=15>слабая</option><option value=30>средняя</option><option value=50>сильная</option></select></div>
@@ -5218,15 +5289,28 @@ let PL=0;
 async function plInit(){plUi(await api('place',{on:2}))}
 async function plSend(on){await call('place',{on:on,w:v('plw'),h:v('plh'),s:v('plsl')});syncAll()}
 function plGo(){plSend(PL?0:1)}
+const BL=[['spawner','Spawner','Спавнер','Структуры'],['trial_spawner','Trial spawner','Испытательный спавнер','Структуры'],['chest','Chest','Сундук','Структуры'],['trapped_chest','Trapped chest','Сундук-ловушка','Структуры'],['ender_chest','Ender chest','Сундук Края','Структуры'],['barrel','Barrel','Бочка','Структуры'],['shulker_box','Shulker box','Шалкер','Структуры'],['end_portal_frame','End portal frame','Рамка портала Края','Структуры'],['enchanting_table','Enchanting table','Стол зачарования','Структуры'],['bookshelf','Bookshelf','Книжная полка','Структуры'],['beacon','Beacon','Маяк','Структуры'],['decorated_pot','Decorated pot','Украшенный горшок','Структуры'],['suspicious_sand','Suspicious sand','Подозрительный песок','Структуры'],['suspicious_gravel','Suspicious gravel','Подозрительный гравий','Структуры'],['command_block','Command block','Командный блок','Структуры'],
+['coal_ore','Coal ore','Угольная руда','Руды'],['iron_ore','Iron ore','Железная руда','Руды'],['copper_ore','Copper ore','Медная руда','Руды'],['gold_ore','Gold ore','Золотая руда','Руды'],['redstone_ore','Redstone ore','Руда редстоуна','Руды'],['lapis_ore','Lapis ore','Лазуритовая руда','Руды'],['diamond_ore','Diamond ore','Алмазная руда','Руды'],['emerald_ore','Emerald ore','Изумрудная руда','Руды'],['quartz_ore','Quartz ore','Кварцевая руда','Руды'],['ancient_debris','Ancient debris','Древние обломки','Руды'],['nether_gold_ore','Nether gold ore','Незер. золотая руда','Руды'],
+['netherite_block','Netherite block','Незеритовый блок','Блоки'],['diamond_block','Diamond block','Алмазный блок','Блоки'],['gold_block','Gold block','Золотой блок','Блоки'],['iron_block','Iron block','Железный блок','Блоки'],['emerald_block','Emerald block','Изумрудный блок','Блоки'],['obsidian','Obsidian','Обсидиан','Блоки'],['crying_obsidian','Crying obsidian','Плачущий обсидиан','Блоки'],['glowstone','Glowstone','Светокамень','Блоки'],['tnt','TNT','Динамит','Блоки'],['lava','Lava','Лава','Блоки'],['glass','Glass','Стекло','Блоки'],['web','Cobweb','Паутина','Блоки'],['furnace','Furnace','Печь','Блоки'],['anvil','Anvil','Наковальня','Блоки'],['bedrock','Bedrock','Бедрок','Блоки'],['mossy_cobblestone','Mossy cobblestone','Мшистый булыжник','Блоки'],
+['amethyst_cluster','Amethyst cluster','Аметистовая друза','Пещеры'],['budding_amethyst','Budding amethyst','Растущий аметист','Пещеры'],['sculk','Sculk','Скалк','Пещеры'],['sculk_shrieker','Sculk shrieker','Скалковый крикун','Пещеры'],['reinforced_deepslate','Reinforced deepslate','Укреплённый сланец','Пещеры']];
+let BSEL=[],BCAT='Все',BCOL={};const BPAL=['00ff78','ffc828','50c8ff','ff5a5a','c878ff','ffffff','ff8c00','a0ff00'];
+function bpOpen(){document.getElementById('bp').style.display='block';bpRender()}
+function bpClose(){document.getElementById('bp').style.display='none'}
+function bpToggle(k){const i=BSEL.indexOf(k);if(i>=0)BSEL.splice(i,1);else if(BSEL.length<8){BSEL.push(k);if(!BCOL[k])BCOL[k]=BPAL[(BSEL.length-1)%8]}bpRender()}
+function bpRender(){const q=document.getElementById('bps').value.toLowerCase();const cats=['Все',...new Set(BL.map(b=>b[3]))];
+document.getElementById('bpc').innerHTML=cats.map(c=>'<button class="s'+(c==BCAT?' on':'')+'" onclick="BCAT=\''+c+'\';bpRender()">'+c+'</button>').join('');
+document.getElementById('bpsel').innerHTML=BSEL.map(k=>{const b=BL.find(x=>x[0]==k);return '<span class=bpch><input type=color value="#'+BCOL[k]+'" onchange="BCOL[\''+k+'\']=this.value.slice(1)"> '+(b?b[2]:k)+' <a onclick="bpToggle(\''+k+'\')">✕</a></span>'}).join('');
+document.getElementById('bpl').innerHTML=BL.filter(b=>(BCAT=='Все'||b[3]==BCAT)&&(!q||b[0].includes(q)||b[1].toLowerCase().includes(q)||b[2].toLowerCase().includes(q))).map(b=>'<div class="bpr'+(BSEL.includes(b[0])?' sel':'')+'" onclick="bpToggle(\''+b[0]+'\')"><span class=bpd style="background:#'+(BCOL[b[0]]||'556')+'"></span><b>'+b[2]+'</b><i>'+b[1]+'</i></div>').join('')}
+async function bpApply(){if(!BSEL.length){bpClose();return}document.getElementById('dfk').value='custom';dgKey();document.getElementById('dfc').value=BSEL.join(',');const o={lang:v('efg')};BSEL.forEach((k,i)=>o['c'+i]=BCOL[k]);await api('espstyle',o);bpClose();dgStart()}
 let DGT=0;
-function esSt(){const o={th:v('eth'),fill:v('efl'),tr:v('etr'),lb:v('elb'),md:v('emd')};for(let i=0;i<6;i++)o['c'+i]=v('ec'+i).replace('#','');call('espstyle',o)}
+function esSt(){const o={th:v('eth'),fill:v('efl'),tr:v('etr'),lb:v('elb'),md:v('emd'),lang:v('efg')};for(let i=0;i<6;i++)o['c'+i]=v('ec'+i).replace('#','');call('espstyle',o)}
 function dgKey(){document.getElementById('dfcw').style.display=v('dfk')=='custom'?'flex':'none'}
 function dgOut(t){document.getElementById('dgo').textContent=String(t).trim()}
 function dgTarget(){const k=v('dfk');return k=='custom'?(v('dfc')||'spawner'):k}
 async function dgList(){const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});const c=(await api('cam',{on:2})).split('\n').slice(0,6).join('\n');dgOut(c.trim()+'\n\n'+b.trim()+'\n\n'+a)}
 async function dgStart(){dgOut(await api('scaf',{on:7,k:dgTarget(),r:v('dfr'),ylo:v('dfy1'),yhi:v('dfy2'),iv:v('dfi'),gm:v('dfg'),auto:1}));clearInterval(DGT);DGT=setInterval(dgList,3000)}
 async function dgStop(){clearInterval(DGT);DGT=0;dgOut(await api('scaf',{on:7,r:0}))}
-async function dgAuto(){dgOut(await api('autopos',{on:1,gm:v('dfg')}));clearInterval(DGT);DGT=setInterval(dgList,3000)}
+async function dgAuto(){dgOut(await api('autopos',{on:1,fresh:1,gm:v('dfg')}));clearInterval(DGT);DGT=setInterval(dgList,3000)}
 let SC=0;
 async function scGo(){await call('scaf',SC?{on:0}:{on:1,eye:v('sce'),br:v('scb'),rad:v('scr')});SC=SC?0:1;document.getElementById('scsw').className='sw '+(SC?'on':'')}
 let BP='0';
@@ -5389,7 +5473,7 @@ const MODS=[
  set:[{id:'k',l:'цель',t:'sel',o:[['spawner','Данжи (спаунеры)'],['spawner,chest','Данжи + сундуки'],['diamond','Алмазы'],['debris','Древние обломки'],['emerald','Изумруды'],['gold','Золото'],['iron','Железо'],['redstone','Редстоун'],['lapis','Лазурит'],['chest','Сундуки'],['diamond,debris,emerald','Ценные руды']],d:'spawner'},
  {id:'r',l:'радиус',t:'sel',o:[15,24,32,48,64,96],d:15},{id:'y1',l:'Y от (пусто=авто)',t:'in',d:''},{id:'y2',l:'Y до (пусто=авто)',t:'in',d:''},{id:'iv',l:'период скана, мс',t:'sel',o:[500,1000,2000,5000],d:1000},{id:'c0',l:'цвет 1',t:'in',d:'00ff78'},{id:'c1',l:'цвет 2',t:'in',d:'ffc828'},{id:'c2',l:'цвет 3',t:'in',d:'50c8ff'},{id:'th',l:'линия',t:'sel',o:[1,2,3,4,6],d:2},{id:'fl',l:'заливка %',t:'sel',o:[0,15,30,50],d:0},
  {id:'g',l:'кадры',t:'sel',o:[['all','все слоты GameMode'],['9','только слот 9']],d:'all'},
- {t:'btns',b:[['Обновить',async()=>{const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});log(b.trim()+'\n\n'+a)}],['Авто: позиция и камера',()=>call('autopos',{on:1,gm:gv('dg','g')})],['Статус авто',()=>call('autopos',{on:2})],['Применить цвета',()=>call('espstyle',{c0:gv('dg','c0'),c1:gv('dg','c1'),c2:gv('dg','c2'),th:gv('dg','th'),fill:gv('dg','fl')})]]},
+ {t:'btns',b:[['Обновить',async()=>{const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});log(b.trim()+'\n\n'+a)}],['Авто: позиция и камера',()=>call('autopos',{on:1,fresh:1,gm:gv('dg','g')})],['Статус авто',()=>call('autopos',{on:2})],['Применить цвета',()=>call('espstyle',{c0:gv('dg','c0'),c1:gv('dg','c1'),c2:gv('dg','c2'),th:gv('dg','th'),fill:gv('dg','fl')})]]},
  {t:'btns',b:[['ESP цели',()=>call('scaf',{on:8,m:1})],['ESP тест',()=>call('scaf',{on:8,m:2})],['ESP выкл',()=>call('scaf',{on:8,m:0})],['Камера (GL)',()=>call('cam',{on:2})]]},
  {t:'btns',b:[['Все слоты вкл',()=>call('gmall',{on:1})],['Все слоты выкл',()=>call('gmall',{on:0})],['Вызовы по слотам',()=>call('gmall',{on:2})]]}]},
 {c:'Мир',id:'fb',n:'Fast brick',st:()=>0,sub:()=>'',
@@ -6145,7 +6229,7 @@ static Str route(const Str &path, const Params &q) {
                 size_t rr = decNum(q, "r", 48);
                 if (rr == 0) { g_dng.on = 0; return "финдер выключен\n"; }
                 std::vector<Str> ks; { Str raw = P(q, "k", g_dng.key.c_str()), cur; raw += ',';
-                    for (char c : raw) { if (c == ',' || c == ' ') { if (cur.size() >= 2 && cur.size() <= 30 && ks.size() < 6) ks.push_back(cur); cur.clear(); } else { char l = (char)tolower((unsigned char)c); if (isalnum((unsigned char)l) || l == '_' || l == ':') cur += l; } } }
+                    for (char c : raw) { if (c == ',' || c == ' ') { if (cur.size() >= 2 && cur.size() <= 30 && ks.size() < 8) ks.push_back(cur); cur.clear(); } else { char l = (char)tolower((unsigned char)c); if (isalnum((unsigned char)l) || l == '_' || l == ':') cur += l; } } }
                 if (ks.empty()) ks.push_back("spawner");
                 Str joined; for (size_t k = 0; k < ks.size(); k++) joined += (k ? "," : "") + ks[k];
                 { std::lock_guard<std::mutex> lk(g_dng.m);
