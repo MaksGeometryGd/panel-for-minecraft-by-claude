@@ -406,11 +406,12 @@ public final class Overlay {
                 public void run() {
                     while (run) {
                         String r = poll();
-                        boolean on = r != null && r.startsWith("E1");
-                        data = r == null ? "E0" : r;
+                        boolean on = r != null && (r.startsWith("E1") || r.startsWith("E2"));
+                        boolean nat = r != null && r.startsWith("N");     // N1: ESP рисует сама игра (хук кадра), вью молчит
+                        data = r == null || nat ? "E0" : r;
                         postInvalidate();
                         try {
-                            Thread.sleep(on ? 70 : 1000);
+                            Thread.sleep(on ? 33 : nat ? 500 : 1000);
                         } catch (InterruptedException e) {
                             return;
                         }
@@ -455,6 +456,22 @@ public final class Overlay {
         @Override
         protected void onDraw(Canvas c) {
             String d = data;
+            if (d != null && d.startsWith("E2")) {                 // E2: "x0 y0 x1 y1 дистанция n имя", координаты в NDC (+y вверх), камера из матриц GL
+                String[] ms = d.split("\n");
+                float w2 = getWidth(), h2 = getHeight();
+                for (int i = 1; i < ms.length; i++) {
+                    String[] f = ms[i].split(" ", 7);
+                    if (f.length < 7) continue;
+                    try {
+                        float x0 = (Float.parseFloat(f[0]) * 0.5f + 0.5f) * w2, x1 = (Float.parseFloat(f[2]) * 0.5f + 0.5f) * w2;
+                        float y0 = (1f - (Float.parseFloat(f[3]) * 0.5f + 0.5f)) * h2, y1 = (1f - (Float.parseFloat(f[1]) * 0.5f + 0.5f)) * h2;
+                        c.drawRect(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1), pt);
+                        c.drawText(f[6] + " " + f[4] + "м" + (f[5].equals("1") ? "" : " x" + f[5]), Math.min(x0, x1), Math.min(y0, y1) - 6f, tx);
+                    } catch (Exception ignored) {
+                    }
+                }
+                return;
+            }
             if (d == null || !d.startsWith("E1")) return;
             String[] ls = d.split("\n");
             float tv;
