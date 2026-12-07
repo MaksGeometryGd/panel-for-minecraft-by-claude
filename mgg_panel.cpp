@@ -2864,7 +2864,7 @@ static bool camTestRows(const float R[4][4], CamSnap &o) {
     for (int i = 0; i < 3; i++) { f[i] = R[3][i] / s3; r[i] = R[0][i] / kx; u[i] = R[1][i] / ky; }
     if (__builtin_fabsf(cv3dot(f, r)) > 0.06f || __builtin_fabsf(cv3dot(f, u)) > 0.06f || __builtin_fabsf(cv3dot(r, u)) > 0.06f) return false;   // строки x, y, w перпендикулярны
     float tanY = s3 / ky, tanX = s3 / kx, fov = 2.f * __builtin_atanf(tanY) * 57.29578f, asp = tanX / tanY;
-    if (!(fov > 12.f && fov < 150.f && asp > 0.3f && asp < 5.f)) return false;
+    if (!(fov > 30.f && fov < 150.f && asp > 0.3f && asp < 5.f)) return false;
     float e[3] = {0, 0, 0};                                                         // глаз: x=y=w=0 одновременно; строки ортогональны, поэтому решение в лоб
     for (int i = 0; i < 3; i++) e[i] = -(R[0][3] / (kx * kx) * R[0][i] + R[1][3] / (ky * ky) * R[1][i] + R[3][3] / (s3 * s3) * R[3][i]);
     if (!(__builtin_fabsf(e[0]) < 3e7f && __builtin_fabsf(e[2]) < 3e7f && __builtin_fabsf(e[1]) < 4000.f)) return false;
@@ -2935,6 +2935,9 @@ static void camEval(int n, int W, int H) {
         if (cl[i] < 0) { cl[i] = (int)rep.size(); rep.push_back((int)i); wt.push_back(0.f); }
         wt[cl[i]] += (float)(cs[i].cnt > 300 ? 300 : cs[i].cnt);
     }
+    { float lf, la; { std::lock_guard<std::mutex> lk0(g_cam.m); lf = g_cam.hasPrev ? g_cam.lastFov : 0.f; la = g_cam.lastAsp; }
+      for (size_t c = 0; c < wt.size(); c++) { const CamCand &r0 = cs[rep[c]]; if (lf > 0.f && __builtin_fabsf(r0.fovY - lf) < 3.f && __builtin_fabsf(r0.asp - la) < 0.1f) wt[c] *= 1.6f;
+        if (W > 0 && H > 0 && __builtin_fabsf(r0.asp - (float)W / H) > 0.25f * ((float)W / H)) wt[c] *= 0.3f; } }
     int mc = -1;
     for (size_t c = 0; c < wt.size(); c++) {
         if (mc < 0) { mc = (int)c; continue; }
@@ -3109,9 +3112,10 @@ static Str espStyleRoute(const Params &q) {
 }
 struct EspItem { float x, y, z; int k, n; };
 static void espTargets(std::vector<EspItem> &out, std::vector<Str> &keys, const float eye[3], bool haveEye) {
-    static std::vector<DngHit> cache; static std::vector<Str> kcache;
+    static std::vector<DngHit> cache; static std::vector<Str> kcache; static long long lastOk = 0;
     { std::unique_lock<std::mutex> lk(g_dng.m, std::try_to_lock);        // финдер держит мьютекс на время скана: не ждём, берём прошлый кадр
-      if (lk.owns_lock()) { cache = g_dng.res.empty() ? g_dng.cand : g_dng.res; kcache = g_dng.keys; } }
+      if (lk.owns_lock()) { std::vector<DngHit> nw = g_dng.res.empty() ? g_dng.cand : g_dng.res; long long t = airNow();
+        if (!nw.empty() || t - lastOk > 4000) { cache = nw; kcache = g_dng.keys; if (!nw.empty()) lastOk = t; } } }
     std::vector<DngHit> hits = cache; keys = kcache;
     for (const DngHit &d : hits) {
         if (out.size() >= 160) break;
@@ -3183,7 +3187,8 @@ static void espDraw(int W, int H) {
         float eye[3]; bool he = espEye(c, eye);
         std::vector<EspItem> it; std::vector<Str> keys;
         if (mode == 2 && he) espTestItems(it, keys, eye); else espTargets(it, keys, eye, he);
-        total = (int)it.size();
+        if (he) std::sort(it.begin(), it.end(), [&](const EspItem &a, const EspItem &b) { float da = (a.x - eye[0]) * (a.x - eye[0]) + (a.y - eye[1]) * (a.y - eye[1]) + (a.z - eye[2]) * (a.z - eye[2]), db = (b.x - eye[0]) * (b.x - eye[0]) + (b.y - eye[1]) * (b.y - eye[1]) + (b.z - eye[2]) * (b.z - eye[2]); return da < db; });
+        total = (int)it.size(); int labN = 0;
         const float th = g_es.th * (fs > 1.5f ? fs / 1.5f : 1.f);
         for (const EspItem &g : it) {
             unsigned col = pal[(g.k < 0 ? 0 : g.k) % 8];
@@ -3195,9 +3200,13 @@ static void espDraw(int W, int H) {
                 float cl[8][4]; bool all = true; for (int i = 0; i < 8 && all; i++) all = camClip(c, V[i], cl[i]) && cl[i][3] > 0.1f;
                 if (all) {
                     ImVec2 sp[8]; for (int i = 0; i < 8; i++) { float nx = cl[i][0] / cl[i][3], ny = cl[i][1] / cl[i][3]; if (c.flipY) ny = -ny; sp[i] = ImVec2((nx * 0.5f + 0.5f) * W, (1.f - (ny * 0.5f + 0.5f)) * H); }
+                    float bx0 = 1e9f, bx1 = -1e9f, by0 = 1e9f, by1 = -1e9f; for (int i = 0; i < 8; i++) { bx0 = std::min(bx0, sp[i].x); bx1 = std::max(bx1, sp[i].x); by0 = std::min(by0, sp[i].y); by1 = std::max(by1, sp[i].y); }
+                    if (bx1 - bx0 > W * 0.9f || by1 - by0 > H * 0.9f) all = false;
+                    if (all) {
                     static const int F[6][4] = {{0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 3, 7, 5}};
                     unsigned fc = (col & 0x00FFFFFF) | ((unsigned)(g_es.fill * 255 / 100) << 24);
                     for (int f = 0; f < 6; f++) dl->AddQuadFilled(sp[F[f][0]], sp[F[f][1]], sp[F[f][2]], sp[F[f][3]], fc);
+                    }
                 }
             }
             for (int e = 0; e < 12; e++) espLine(dl, c, V[E[e][0]], V[E[e][1]], col, th, W, H);
@@ -3207,6 +3216,7 @@ static void espDraw(int W, int H) {
             float sx = (nx * 0.5f + 0.5f) * W, sy = (1.f - (ny * 0.5f + 0.5f)) * H;
             if (sx < -50 || sx > W + 50 || sy < -50 || sy > H + 50) continue;
             float dist = he ? __builtin_sqrtf((ctr[0] - eye[0]) * (ctr[0] - eye[0]) + (ctr[1] - 1.2f + 0.5f - eye[1]) * (ctr[1] - 1.2f + 0.5f - eye[1]) + (ctr[2] - eye[2]) * (ctr[2] - eye[2])) : w;
+            if (++labN > 24 && mode != 2) { continue; }
             if (!g_es.labels) { if (g_es.tracers && mode == 1) dl->AddLine(ImVec2(W / 2.f, (float)H), ImVec2(sx, sy), (col & 0x00FFFFFF) | 0x66000000, 1.f); continue; }
             const bool ru = g_es.lang == 1 && g_fontCyr.load(); Str nm = g.k >= 0 && g.k < (int)keys.size() ? espDisp(keys[g.k], ru) : Str("?");
             char t[120]; snprintf(t, sizeof t, "%s %.0f%s%s", nm.c_str(), dist, ru ? "\xD0\xBC" : "m", g.n > 1 ? (" x" + std::to_string(g.n)).c_str() : "");
