@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <climits>
 #include <algorithm>
+#include <unordered_set>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -1103,7 +1104,11 @@ static bool airFeet(const float p[3], float &fy) {                // Y ног: �
 // ---- финдер: ищет по имени блока (spawner = данжи/трайлы/шахты, diamond, debris, chest ...) в загруженных чанках вокруг игрока. Идёт кусками по кадру (главный поток, как и вызовы игры)
 struct DngHit { int x, y, z, n, k; };
 static void autoFrame(uintptr_t gm);   // авто-поиск позиции и камеры (определён ниже)
+struct SavHit { int x, y, z, n; Str name; };
+struct ChEnt { int yb; std::vector<DngHit> h; };
 struct DngCfg {
+    bool fast = false; std::unordered_map<long long, ChEnt> chCache; std::vector<DngHit> chH; long long openKey = 0; bool openValid = false; int openYb = 0;
+    bool saver = false; std::vector<SavHit> sav; std::vector<std::pair<int, int>> chunks; std::unordered_set<long long> loadedCh;
     std::atomic<int> on{0}; std::mutex m; Str key = "spawner"; std::vector<Str> keys{"spawner"}; int R = 48, yLo = -64, yHi = 64;
     std::unordered_map<uintptr_t, char> isT; std::unordered_map<uintptr_t, uint32_t> tcnt; Str keyCached;
     int ox = 0, oy = 0, oz = 0; long long cur = 0, total = 0; bool scanning = false; long long nextAt = 0; int iv = 1000; bool relY = false; int yb = 0;
@@ -1142,16 +1147,41 @@ static void dngFrame(uintptr_t gm) {
         g_dng.ox = (int)__builtin_floorf(p[0]); g_dng.oz = (int)__builtin_floorf(p[2]); g_dng.oy = (int)__builtin_floorf(p[1]);
         g_dng.px = g_dng.ox; g_dng.py = g_dng.oy; g_dng.pz = g_dng.oz;
         g_dng.yb = g_dng.relY ? g_dng.oy : 0;                                  // относительная высота: окно по Y едет за игроком
-        int w = 2 * g_dng.R + 1; g_dng.total = (long long)w * w * (g_dng.yHi - g_dng.yLo + 1); g_dng.cur = 0; g_dng.cand.clear(); g_dng.cells = g_dng.loaded = 0; g_dng.tcnt.clear();
+        { int hh = g_dng.yHi - g_dng.yLo + 1; g_dng.chunks.clear(); g_dng.loadedCh.clear();
+          for (int cz = (g_dng.oz - g_dng.R) >> 4; cz <= (g_dng.oz + g_dng.R) >> 4; cz++) for (int cx = (g_dng.ox - g_dng.R) >> 4; cx <= (g_dng.ox + g_dng.R) >> 4; cx++) g_dng.chunks.push_back({cx, cz});
+          int ox = g_dng.ox, oz = g_dng.oz; std::sort(g_dng.chunks.begin(), g_dng.chunks.end(), [&](const std::pair<int, int> &a, const std::pair<int, int> &b) { long long da = (long long)(a.first * 16 + 8 - ox) * (a.first * 16 + 8 - ox) + (long long)(a.second * 16 + 8 - oz) * (a.second * 16 + 8 - oz), db = (long long)(b.first * 16 + 8 - ox) * (b.first * 16 + 8 - ox) + (long long)(b.second * 16 + 8 - oz) * (b.second * 16 + 8 - oz); return da < db; });
+          g_dng.total = (long long)g_dng.chunks.size() * 256LL * hh; }
+        g_dng.cur = 0; g_dng.cand.clear(); g_dng.cells = g_dng.loaded = 0; g_dng.tcnt.clear();
         if (g_dng.keyCached != g_dng.key) { g_dng.isT.clear(); g_dng.keyCached = g_dng.key; }
+        if (!g_dng.fast) g_dng.chCache.clear();
+        else { int pcx = g_dng.ox >> 4, pcz = g_dng.oz >> 4;                       // рядом с игроком пересканируем всегда (ломаешь/ставишь), остальное — по 1/16 за проход
+            for (auto it = g_dng.chCache.begin(); it != g_dng.chCache.end();) { int cx = (int)(it->first >> 32), cz = (int)(it->first & 0xFFFFFFFF); bool near = abs(cx - pcx) <= 2 && abs(cz - pcz) <= 2;
+                if (near || (unsigned)((cx * 73856093) ^ (cz * 19349663) ^ (int)g_dng.scans) % 16 == 0) it = g_dng.chCache.erase(it); else ++it; } }
+        g_dng.chH.clear(); g_dng.openValid = false;
         g_dng.scanning = true; g_dng.err.clear();
     }
     uintptr_t reg = veinRegion(gm);
     if (!reg) { g_dng.err = "регион мира не получен (хук кадра/getRegion)\n"; return; }
-    int w = 2 * g_dng.R + 1, h = g_dng.yHi - g_dng.yLo + 1; long long t0 = dngNs();
+    int h = g_dng.yHi - g_dng.yLo + 1; long long t0 = dngNs(); const long long per = 256LL * h;
     while (g_dng.cur < g_dng.total) {
-        for (int k = 0; k < 256 && g_dng.cur < g_dng.total; k++, g_dng.cur++) {
-            long long c = g_dng.cur; int y = g_dng.yb + g_dng.yLo + (int)(c % h); c /= h; int z = g_dng.oz - g_dng.R + (int)(c % w); int x = g_dng.ox - g_dng.R + (int)(c / w);
+        for (int k = 0; k < 256 && g_dng.cur < g_dng.total; k++) {
+            long long ci = g_dng.cur / per, inner = g_dng.cur % per; const std::pair<int, int> &ch = g_dng.chunks[(size_t)ci];
+            if (inner == 0) {                                                  // чанк загружен? пробуем несколько высот; нет -> пропускаем весь столбец разом
+                if (g_dng.openValid) { if (g_dng.fast) g_dng.chCache[g_dng.openKey] = {g_dng.openYb, g_dng.chH}; g_dng.openValid = false; }
+                static const int PY[4] = {-60, 0, 40, 64}; bool ld = false;
+                for (int q = 0; q < 4 && !ld; q++) { int pp[3] = {ch.first * 16 + 8, PY[q], ch.second * 16 + 8}; ld = veinBlockAt(reg, pp) != 0; }
+                g_dng.cells++;
+                if (!ld) { g_dng.cur += per; continue; }
+                long long ck = ((long long)ch.first << 32) ^ (unsigned)ch.second; g_dng.loadedCh.insert(ck);
+                if (g_dng.fast) { auto ce = g_dng.chCache.find(ck);
+                    if (ce != g_dng.chCache.end() && (!g_dng.relY || abs(ce->second.yb - g_dng.yb) <= 4)) {      // чанк уже просканирован: берём готовые находки
+                        for (const DngHit &d : ce->second.h) { bool mg = false; for (DngHit &e : g_dng.cand) if (e.k == d.k && abs(e.x - d.x) <= 3 && abs(e.y - d.y) <= 3 && abs(e.z - d.z) <= 3) { e.n += d.n; mg = true; break; } if (!mg && g_dng.cand.size() < 400) g_dng.cand.push_back(d); }
+                        g_dng.cur += per; continue; } }
+                g_dng.openKey = ck; g_dng.openYb = g_dng.yb; g_dng.openValid = true; g_dng.chH.clear();
+            }
+            g_dng.cur++;
+            int y = g_dng.yb + g_dng.yLo + (int)(inner % h); long long col = inner / h; int x = ch.first * 16 + (int)(col & 15), z = ch.second * 16 + (int)(col >> 4);
+            if (abs(x - g_dng.ox) > g_dng.R || abs(z - g_dng.oz) > g_dng.R) continue;
             int pos[3] = {x, y, z}; uintptr_t b = veinBlockAt(reg, pos); g_dng.cells++;
             if (!b) continue;
             g_dng.loaded++; g_dng.tcnt[b]++;
@@ -1160,9 +1190,20 @@ static void dngFrame(uintptr_t gm) {
             if (!f) continue;
             bool merged = false;
             for (DngHit &d : g_dng.cand) if (d.k == f - 1 && abs(d.x - x) <= 3 && abs(d.y - y) <= 3 && abs(d.z - z) <= 3) { d.n++; merged = true; break; }
-            if (!merged && g_dng.cand.size() < 300) g_dng.cand.push_back({x, y, z, 1, f - 1});
+            if (!merged && g_dng.cand.size() < 400) g_dng.cand.push_back({x, y, z, 1, f - 1});
+            if (g_dng.fast) { bool mc = false; for (DngHit &d : g_dng.chH) if (d.k == f - 1 && abs(d.x - x) <= 3 && abs(d.y - y) <= 3 && abs(d.z - z) <= 3) { d.n++; mc = true; break; } if (!mc && g_dng.chH.size() < 48) g_dng.chH.push_back({x, y, z, 1, f - 1}); }
         }
-        if (dngNs() - t0 > 2000000) return;                        // 2 мс на кадр
+        if (dngNs() - t0 > 3000000) return;                        // 3 мс на кадр
+    }
+    if (g_dng.openValid) { if (g_dng.fast) g_dng.chCache[g_dng.openKey] = {g_dng.openYb, g_dng.chH}; g_dng.openValid = false; }
+    if (g_dng.saver) {                                                   // ESP saver: старые находки в чанках, которые сейчас не загружены, остаются; в загруженных — заменяются свежими
+        std::vector<SavHit> ns;
+        for (const SavHit &sv : g_dng.sav) if (!g_dng.loadedCh.count(((long long)(sv.x >> 4) << 32) ^ (unsigned)(sv.z >> 4))) ns.push_back(sv);
+        for (const DngHit &d : g_dng.cand) { Str nm = d.k >= 0 && d.k < (int)g_dng.keys.size() ? g_dng.keys[d.k] : g_dng.key; bool dup = false;
+            for (const SavHit &sv : ns) if (sv.name == nm && abs(sv.x - d.x) <= 3 && abs(sv.y - d.y) <= 3 && abs(sv.z - d.z) <= 3) { dup = true; break; }
+            if (!dup) ns.push_back({d.x, d.y, d.z, d.n, nm}); }
+        if (ns.size() > 800) ns.erase(ns.begin(), ns.begin() + (ns.size() - 800));
+        g_dng.sav = ns;
     }
     g_dng.res = g_dng.cand; g_dng.scanning = false; g_dng.scans++; g_dng.nextAt = nowMs + g_dng.iv;   // период пересканирования (по умолчанию 1 с)
 }
@@ -3117,10 +3158,16 @@ static void espTargets(std::vector<EspItem> &out, std::vector<Str> &keys, const 
     static std::vector<DngHit> cache; static std::vector<Str> kcache; static long long lastOk = 0;
     { std::unique_lock<std::mutex> lk(g_dng.m, std::try_to_lock);        // финдер держит мьютекс на время скана: не ждём, берём прошлый кадр
       if (lk.owns_lock()) { std::vector<DngHit> nw = g_dng.res.empty() ? g_dng.cand : g_dng.res; long long t = airNow();
-        if (!nw.empty() || t - lastOk > 4000) { cache = nw; kcache = g_dng.keys; if (!nw.empty()) lastOk = t; } } }
+        std::vector<Str> nk = g_dng.keys;
+        if (g_dng.saver) for (const SavHit &sv : g_dng.sav) {
+            int ki = -1; for (size_t i = 0; i < nk.size(); i++) if (nk[i] == sv.name) { ki = (int)i; break; }
+            if (ki < 0 && nk.size() < 32) { nk.push_back(sv.name); ki = (int)nk.size() - 1; } if (ki < 0) continue;
+            bool dup = false; for (const DngHit &h : nw) if (h.k == ki && abs(h.x - sv.x) <= 3 && abs(h.y - sv.y) <= 3 && abs(h.z - sv.z) <= 3) { dup = true; break; }
+            if (!dup) nw.push_back({sv.x, sv.y, sv.z, sv.n, ki}); }
+        if (!nw.empty() || t - lastOk > 4000 || g_dng.saver) { cache = nw; kcache = nk; if (!nw.empty()) lastOk = t; } } }
     std::vector<DngHit> hits = cache; keys = kcache;
     for (const DngHit &d : hits) {
-        if (out.size() >= 160) break;
+        if (out.size() >= 500) break;
         out.push_back({(float)d.x, (float)d.y, (float)d.z, d.k, d.n});
     }
     (void)eye; (void)haveEye;
@@ -3198,16 +3245,21 @@ static void espDraw(int W, int H) {
             float V[8][3] = {{x0, y0, z0}, {x1, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x0, y0, z1}, {x1, y0, z1}, {x0, y1, z1}, {x1, y1, z1}};
             static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
             if (g_es.maxd > 0 && he) { float dd = __builtin_sqrtf((g.x + .5f - eye[0]) * (g.x + .5f - eye[0]) + (g.y + .5f - eye[1]) * (g.y + .5f - eye[1]) + (g.z + .5f - eye[2]) * (g.z + .5f - eye[2])); if (dd > g_es.maxd) continue; }
-            if (g_es.fill > 0) {                                                   // полупрозрачная заливка граней (если все 8 углов перед камерой)
-                float cl[8][4]; bool all = true; for (int i = 0; i < 8 && all; i++) all = camClip(c, V[i], cl[i]) && cl[i][3] > 0.1f;
+            if (g_es.fill > 0) {                                                   // полупрозрачная заливка граней с отсечением по ближней плоскости (не мигает у лица)
+                float cl[8][4]; bool all = true; for (int i = 0; i < 8 && all; i++) all = camClip(c, V[i], cl[i]);
                 if (all) {
-                    ImVec2 sp[8]; for (int i = 0; i < 8; i++) { float nx = cl[i][0] / cl[i][3], ny = cl[i][1] / cl[i][3]; if (c.flipY) ny = -ny; sp[i] = ImVec2((nx * 0.5f + 0.5f) * W, (1.f - (ny * 0.5f + 0.5f)) * H); }
-                    float bx0 = 1e9f, bx1 = -1e9f, by0 = 1e9f, by1 = -1e9f; for (int i = 0; i < 8; i++) { bx0 = std::min(bx0, sp[i].x); bx1 = std::max(bx1, sp[i].x); by0 = std::min(by0, sp[i].y); by1 = std::max(by1, sp[i].y); }
-                    if (bx1 - bx0 > W * 0.9f || by1 - by0 > H * 0.9f) all = false;
-                    if (all) {
                     static const int F[6][4] = {{0, 1, 3, 2}, {4, 5, 7, 6}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 3, 7, 5}};
-                    unsigned fc = (col & 0x00FFFFFF) | ((unsigned)(g_es.fill * 255 / 100) << 24);
-                    for (int f = 0; f < 6; f++) dl->AddQuadFilled(sp[F[f][0]], sp[F[f][1]], sp[F[f][2]], sp[F[f][3]], fc);
+                    unsigned fc = (col & 0x00FFFFFF) | ((unsigned)(g_es.fill * 255 / 100) << 24); const float nr = 0.1f;
+                    for (int f = 0; f < 6; f++) {
+                        float poly[8][4]; int n = 0;
+                        for (int e = 0; e < 4; e++) { const float *pa = cl[F[f][e]], *pb = cl[F[f][(e + 1) & 3]]; bool ia = pa[3] >= nr, ib = pb[3] >= nr;
+                            if (ia) { memcpy(poly[n], pa, 16); n++; }
+                            if (ia != ib) { float t = (nr - pa[3]) / (pb[3] - pa[3]); for (int i = 0; i < 4; i++) poly[n][i] = pa[i] + t * (pb[i] - pa[i]); n++; } }
+                        if (n < 3) continue;
+                        ImVec2 pts[8]; for (int i = 0; i < n; i++) { float nx = poly[i][0] / poly[i][3], ny = poly[i][1] / poly[i][3]; if (c.flipY) ny = -ny; pts[i] = ImVec2((nx * 0.5f + 0.5f) * W, (1.f - (ny * 0.5f + 0.5f)) * H); }
+                        float ar = 0; for (int i = 0; i < n; i++) { const ImVec2 &p0 = pts[i], &p1 = pts[(i + 1) % n]; ar += p0.x * p1.y - p1.x * p0.y; }
+                        if (ar < 0) std::reverse(pts, pts + n);
+                        dl->AddConvexPolyFilled(pts, n, fc);
                     }
                 }
             }
@@ -3654,7 +3706,10 @@ static bool camEyePos(float e[3]) {
     else if (st < 0 || __builtin_fabsf(vel[1]) < 0.3f) { float fr = m[1] - __builtin_floorf(m[1]); st = (fr >= 0.45f && fr <= 0.8f) ? 1 : 0; }
     float t = (float)(now - lt); if (t > 55.f) t = 55.f; if (t < 0.f) t = 0.f; t /= 1000.f;
     float sp = __builtin_sqrtf(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]); if (sp > 40.f) t = 0.f;      // телепорт/рывок — не экстраполируем
-    e[0] = m[0] + vel[0] * t; e[2] = m[2] + vel[2] * t; e[1] = m[1] + vel[1] * t + (st ? 0.f : 1.62f); return true;
+    // вертикаль: без экстраполяции, с лёгким сглаживанием (прыжок/полёт иначе дёргают рамки), при рывке > 3 блоков — сразу прыгаем
+    static float sy = 0; static long long sT = 0; float ty = m[1] + (st ? 0.f : 1.62f); float dts = sT ? (float)(now - sT) / 1000.f : 1.f; sT = now;
+    if (dts > 0.5f || __builtin_fabsf(ty - sy) > 3.f) sy = ty; else { float k = dts / 0.05f; if (k > 1.f) k = 1.f; sy += (ty - sy) * k; }
+    e[0] = m[0] + vel[0] * t; e[2] = m[2] + vel[2] * t; e[1] = sy; return true;
 }
 #endif
 static bool wFov(const Img &im, float &f) {
@@ -4920,7 +4975,7 @@ input,select{padding:3px 5px;margin:1px 0}
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Ещё настройки</summary>
 <div class=zr><b>обновление</b><select id=bei onchange="beSet()"><option value=500>0.5 с</option><option value=1000 selected>1 с</option><option value=2000>2 с</option><option value=5000>5 с</option></select><b>линия</b><select id=bet onchange="beSet()"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>6</option></select></div>
 <div class=zr><b>трассеры</b><select id=betr onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><b>подписи</b><select id=belb onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><b>до</b><select id=bem onchange="beSet()"><option value=0>без предела</option><option value=20>20 м</option><option value=50>50 м</option><option value=100>100 м</option></select></div>
-<div class=zr><b>высота</b><input id=bey1 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><b>..</b><input id=bey2 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><select id=behm onchange="beSet()"><option value=a>авто ±10</option><option value=u>ULTRA -59..255</option></select><b>кадры</b><select id=beq onchange="beSet()"><option value=all>все слоты</option><option value=9>слот 9</option></select></div>
+<div class=zr><b>высота</b><input id=bey1 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><b>..</b><input id=bey2 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><select id=behm onchange="beSet()"><option value=a>авто ±10</option><option value=u>ULTRA -59..255</option></select><select id=besv onchange="beSet()"><option value=0>saver выкл</option><option value=1>ESP saver вкл</option></select><button class=s onclick="call('scaf',{on:7,sv:'c'})">очистить сохр.</button><select id=befm onchange="beSet()"><option value=0>скан обычный</option><option value=1>скан быстрый (кэш, бета)</option></select><b>кадры</b><select id=beq onchange="beSet()"><option value=all>все слоты</option><option value=9>слот 9</option></select></div>
 </details>
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Диагностика</summary>
 <div class=zr><button class=s onclick="call('cam',{on:2})">Камера (GL)</button><button class=s onclick="call('autopos',{on:1,fresh:1,gm:BE.gm})">Найти позицию заново</button><button class=s onclick="call('autopos',{on:2})">Статус поиска</button></div>
@@ -5401,8 +5456,8 @@ let BE={on:0,r:15,fill:0,lang:'ru',iv:1000,th:2,tr:1,lb:1,md:0,y1:'',y2:'',gm:'a
 const BEPRE={dungeon:['spawner','chest'],ores:['diamond_ore','ancient_debris','emerald_ore','gold_ore','iron_ore','redstone_ore','lapis_ore','coal_ore'],chests:['chest','trapped_chest','ender_chest','barrel','shulker_box']};
 function $i(i){return document.getElementById(i)}
 function beSave(){try{BE.keys=BSEL.slice();BE.col=Object.assign({},BCOL);localStorage.setItem(BEK,JSON.stringify(BE))}catch(e){}}
-function beRead(){BE.r=+v('ber');BE.fill=+v('bel');BE.lang=v('beg');BE.iv=+v('bei');BE.th=+v('bet');BE.tr=+v('betr');BE.lb=+v('belb');BE.md=+v('bem');BE.y1=v('bey1');BE.y2=v('bey2');BE.gm=v('beq');BE.hm=v('behm');$i('bervl').textContent=BE.r>64?'ULTRA':BE.r}
-function beUI(){$i('ber').value=BE.r;$i('bervl').textContent=BE.r>64?'ULTRA':BE.r;$i('behm').value=BE.hm||'a';$i('bel').value=BE.fill;$i('beg').value=BE.lang;$i('bei').value=BE.iv;$i('bet').value=BE.th;$i('betr').value=BE.tr;$i('belb').value=BE.lb;$i('bem').value=BE.md;$i('bey1').value=BE.y1;$i('bey2').value=BE.y2;$i('beq').value=BE.gm;$i('besw').className='sw'+(BE.on?' on':'');beChips()}
+function beRead(){BE.r=+v('ber');BE.fill=+v('bel');BE.lang=v('beg');BE.iv=+v('bei');BE.th=+v('bet');BE.tr=+v('betr');BE.lb=+v('belb');BE.md=+v('bem');BE.y1=v('bey1');BE.y2=v('bey2');BE.gm=v('beq');BE.hm=v('behm');BE.sv=v('besv');BE.fm=v('befm');$i('bervl').textContent=BE.r>64?'ULTRA':BE.r}
+function beUI(){$i('ber').value=BE.r;$i('bervl').textContent=BE.r>64?'ULTRA':BE.r;$i('behm').value=BE.hm||'a';$i('besv').value=BE.sv||'0';$i('befm').value=BE.fm||'0';$i('bel').value=BE.fill;$i('beg').value=BE.lang;$i('bei').value=BE.iv;$i('bet').value=BE.th;$i('betr').value=BE.tr;$i('belb').value=BE.lb;$i('bem').value=BE.md;$i('bey1').value=BE.y1;$i('bey2').value=BE.y2;$i('beq').value=BE.gm;$i('besw').className='sw'+(BE.on?' on':'');beChips()}
 function beLoad(){try{Object.assign(BE,JSON.parse(localStorage.getItem(BEK)||'{}'))}catch(e){}BE.on=0;BSEL=(BE.keys||['spawner']).slice();BCOL=Object.assign({},BE.col||{});beUI()}
 function beChips(){BSEL.forEach((k,i)=>{if(!BCOL[k])BCOL[k]=BPAL[i%8]});$i('bechips').innerHTML=BSEL.length?BSEL.map(k=>{const b=BL.find(x=>x[0]==k);return '<span class=bpch><input type=color value="#'+BCOL[k]+'" onchange="BCOL[\''+k+'\']=this.value.slice(1);beSet()"> '+(b?b[2]:k)+' <a onclick="bpToggle(\''+k+'\');beChips();beSet()">✕</a></span>'}).join(''):'<span style="opacity:.6;font-size:12px">блоки не выбраны — нажми «＋ Блоки»</span>'}
 function bePreset(n){BSEL=BEPRE[n].slice();beChips();beSet()}
@@ -5411,7 +5466,7 @@ async function beApply(){
  beSave();if(!BE.on||!BSEL.length)return;
  const o={lang:BE.lang,th:BE.th,fill:BE.fill,tr:BE.tr,lb:BE.lb,md:BE.md};BSEL.forEach((k,i)=>o['c'+i]=BCOL[k]||BPAL[i%8]);
  await api('espstyle',o);
- await api('scaf',{on:7,k:BSEL.join(','),r:BE.r>64?999:BE.r,iv:BE.iv,ylo:BE.y1,yhi:BE.y2,hm:BE.hm,gm:BE.gm,auto:1});
+ await api('scaf',{on:7,k:BSEL.join(','),r:BE.r>64?999:BE.r,iv:BE.iv,ylo:BE.y1,yhi:BE.y2,hm:BE.hm,sv:BE.sv||'0',fm:BE.fm||'0',gm:BE.gm,auto:1});
  await api('scaf',{on:8,m:1});bePoll()}
 async function beToggle(){
  BE.on=BE.on?0:1;$i('besw').className='sw'+(BE.on?' on':'');
@@ -6340,6 +6395,10 @@ static Str route(const Str &path, const Params &q) {
             int fi = setup(fo, 12); if (fi < 0) return "не встал хук кадра\n";
             g_air.bs = bi; return "Fast brick включён: поставь блок и держи, цепочка дойдёт сама\n";
         }
+        if (on == "7" && !P(q, "sv").empty()) {
+            { std::lock_guard<std::mutex> lk(g_dng.m); Str v = P(q, "sv"); if (v == "c") g_dng.sav.clear(); else g_dng.saver = v == "1"; }
+            if (P(q, "k").empty() && P(q, "r").empty()) { std::lock_guard<std::mutex> lk(g_dng.m); return Str("ESP saver ") + (g_dng.saver ? "включён" : "выключен") + ", сохранено: " + std::to_string(g_dng.sav.size()) + "\n"; }
+        }
         if (on == "7") {                                           // финдер: k=цели через запятую (spawner,diamond,...), r радиус 16..96 (0 = выключить), ylo/yhi, gm=all|9 источник кадров, auto=1 запустить авто-поиск позиции/камеры; без параметров = список
             if (!P(q, "k").empty() || !P(q, "r").empty()) {
                 size_t rr = decNum(q, "r", 48);
@@ -6349,7 +6408,7 @@ static Str route(const Str &path, const Params &q) {
                 if (ks.empty()) ks.push_back("spawner");
                 Str joined; for (size_t k = 0; k < ks.size(); k++) joined += (k ? "," : "") + ks[k];
                 { std::lock_guard<std::mutex> lk(g_dng.m);
-                  g_dng.keys = ks; g_dng.key = joined; g_dng.isT.clear(); g_dng.keyCached = joined;
+                  g_dng.keys = ks; g_dng.key = joined; g_dng.isT.clear(); g_dng.chCache.clear(); g_dng.fast = P(q, "fm") == "1"; g_dng.keyCached = joined;
                   g_dng.R = rr >= 999 ? 256 : (int)std::min<size_t>(96, std::max<size_t>(4, rr)); g_dng.iv = (int)std::min<size_t>(60000, std::max<size_t>(200, decNum(q, "iv", 1000))); g_dng.scanning = false; g_dng.nextAt = 0; g_dng.res.clear(); g_dng.cand.clear(); g_dng.err.clear();
                   bool autoY = P(q, "ylo").empty() && P(q, "yhi").empty(); bool ultraY = P(q, "hm") == "u";   // Y не задан: окно ±10 вокруг игрока (едет вместе с ним); hm=u — ULTRA: вся высота -59..255
                   g_dng.relY = (autoY && !ultraY) || P(q, "ry") == "1";
