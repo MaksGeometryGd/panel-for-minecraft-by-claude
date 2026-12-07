@@ -474,13 +474,15 @@ public final class Overlay {
             }
             if (d == null || !d.startsWith("E1")) return;
             String[] ls = d.split("\n");
-            float tv;
+            float tv, nasp = 0f;
             try {
-                tv = Float.parseFloat(ls[0].substring(3).trim());
+                String[] hp = ls[0].trim().split(" ");                  // "E1 tan(fov/2) [пропорции экрана игры]"
+                tv = Float.parseFloat(hp[1]);
+                if (hp.length > 2) nasp = Float.parseFloat(hp[2]);
             } catch (Exception e) {
                 return;
             }
-            float w = getWidth(), h = getHeight(), asp = w / h;
+            float w = getWidth(), h = getHeight(), asp = nasp > 0.3f && nasp < 5f ? nasp : w / h;
             for (int i = 1; i < ls.length; i++) {
                 String[] f = ls[i].split(" ", 6);
                 if (f.length < 6) continue;
