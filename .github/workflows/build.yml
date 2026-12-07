@@ -110,7 +110,7 @@ jobs:
             mkdir -p imobj; OKI=1
             for F in imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp backends/imgui_impl_opengl3.cpp; do
               O=imobj/$(basename "$F" .cpp).o
-              $CXX -std=c++17 -O2 -fPIC -DIMGUI_IMPL_OPENGL_ES3 -Iimgui -Iimgui/backends -c "imgui/$F" -o "$O" || { OKI=0; echo "=== ImGui: $F не собрался"; break; }
+              $CXX -std=c++17 -O2 -fPIC -DNDEBUG -DIMGUI_IMPL_OPENGL_ES3 -Iimgui -Iimgui/backends -c "imgui/$F" -o "$O" || { OKI=0; echo "=== ImGui: $F не собрался"; break; }
               IMOBJ="$IMOBJ $O"
             done
             [ "$OKI" = 1 ] && HAS_IMGUI=1
@@ -122,7 +122,7 @@ jobs:
           BUILT=0
           if [ "$HAS_IMGUI" = 1 ]; then
             if $CXX -std=c++17 -O2 -shared -fPIC -static-libstdc++ \
-                 -DMGG_HAS_DOBBY -DMGG_HAS_IMGUI -Iimgui -Iimgui/backends \
+                 -DNDEBUG -DMGG_HAS_DOBBY -DMGG_HAS_IMGUI -Iimgui -Iimgui/backends \
                  -DMGG_TOKEN="\"$TOKEN\"" \
                  -o libmggpanel.so mgg_panel.cpp $IMOBJ -Wl,--start-group $DOBBY_LIBS -Wl,--end-group -llog -ldl -lGLESv3 -lEGL; then
               BUILT=1; echo "=== панель собрана С ImGui"
