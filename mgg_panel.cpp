@@ -2871,7 +2871,8 @@ static bool camTestRows(const float R[4][4], CamSnap &o) {
     memcpy(o.R, R, sizeof o.R); memcpy(o.eye, e, 12); memcpy(o.fwd, f, 12); memcpy(o.right, r, 12); memcpy(o.up, u, 12);
     o.fovY = fov; o.asp = asp; o.rel = cv3len(e) < 0.25f; return true;
 }
-static bool camPlayerMem(float p[3]);      // позиция из памяти (ниже): нужна только для матриц «относительно камеры»
+static bool camPlayerMem(float p[3]);
+static bool camEyePos(float e[3]);      // позиция из памяти (ниже): нужна только для матриц «относительно камеры»
 static bool camRotMem(float &pitch, float &yaw);   // поворот из памяти (ниже): выбирает мировую матрицу среди кандидатов
 static float camAng(const float *a, const float *b) { float d = cv3dot(a, b); if (d > 1.f) d = 1.f; if (d < -1.f) d = -1.f; return __builtin_acosf(d) * 57.29578f; }
 static void camFwdFromRot(float pitch, float yaw, float f[3]) { float p = pitch * 0.0174533f, y = yaw * 0.0174533f; f[0] = -__builtin_sinf(y) * __builtin_cosf(p); f[1] = -__builtin_sinf(p); f[2] = __builtin_cosf(y) * __builtin_cosf(p); }
@@ -2911,7 +2912,7 @@ static void camEval(int n, int W, int H) {
         memcpy(uniq[nu], g_glBuf[i], 64); ucnt[nu++] = 1;
     }
     float pm[3]; bool hasMem = camPlayerMem(pm); float memEye[3] = {pm[0], pm[1] + 1.62f, pm[2]};
-    if (hasMem) { float fy; airFeet(pm, fy); memEye[1] = fy + 1.62f; }
+    if (hasMem) { float ee[3]; if (camEyePos(ee)) memcpy(memEye, ee, 12); }
     float mp = 0, my = 0, mf[3] = {0, 0, 1}; bool hasRot = camRotMem(mp, my); if (hasRot) camFwdFromRot(mp, my, mf);
     std::vector<CamCand> cs; std::vector<CamSnap> ss;
     for (int u = 0; u < nu; u++) {
@@ -2936,7 +2937,8 @@ static void camEval(int n, int W, int H) {
         wt[cl[i]] += (float)(cs[i].cnt > 300 ? 300 : cs[i].cnt);
     }
     { float lf, la; { std::lock_guard<std::mutex> lk0(g_cam.m); lf = g_cam.hasPrev ? g_cam.lastFov : 0.f; la = g_cam.lastAsp; }
-      for (size_t c = 0; c < wt.size(); c++) { const CamCand &r0 = cs[rep[c]]; if (lf > 0.f && __builtin_fabsf(r0.fovY - lf) < 3.f && __builtin_fabsf(r0.asp - la) < 0.1f) wt[c] *= 1.6f;
+      for (size_t c = 0; c < wt.size(); c++) { const CamCand &r0 = cs[rep[c]]; if (lf > 0.f && __builtin_fabsf(r0.fovY - lf) < 15.f && __builtin_fabsf(r0.asp - la) < 0.1f) wt[c] *= 1.3f;
+        if (hasRot && r0.rotErr >= 0) { if (r0.rotErr < 6.f) wt[c] *= 3.f; else if (r0.rotErr > 25.f) wt[c] *= 0.25f; }
         if (W > 0 && H > 0 && __builtin_fabsf(r0.asp - (float)W / H) > 0.25f * ((float)W / H)) wt[c] *= 0.3f; } }
     int mc = -1;
     for (size_t c = 0; c < wt.size(); c++) {
@@ -2982,7 +2984,7 @@ static bool camRotDeg(float &pitch, float &yaw) {
 }
 static bool camClip(const CamSnap &c, const float P[3], float cl[4]) {
     float x = P[0], y = P[1], z = P[2];
-    if (c.rel) { float m[3]; if (!camPlayerMem(m)) return false; float fy; airFeet(m, fy); x -= m[0]; y -= fy + 1.62f; z -= m[2]; }
+    if (c.rel) { float m[3]; if (!camEyePos(m)) return false; x -= m[0]; y -= m[1]; z -= m[2]; }
     for (int r = 0; r < 4; r++) cl[r] = c.R[r][0] * x + c.R[r][1] * y + c.R[r][2] * z + c.R[r][3];
     return true;
 }
@@ -3125,7 +3127,7 @@ static void espTargets(std::vector<EspItem> &out, std::vector<Str> &keys, const 
 }
 static bool espEye(const CamSnap &c, float eye[3]) {
     if (!c.rel) { memcpy(eye, c.eye, 12); return true; }
-    float m[3]; if (!camPlayerMem(m)) return false; float fy; airFeet(m, fy); eye[0] = m[0]; eye[1] = fy + 1.62f; eye[2] = m[2]; return true;
+    return camEyePos(eye);
 }
 static void espTestItems(std::vector<EspItem> &out, std::vector<Str> &keys, const float e[3]) {
     keys = {"S +z", "N -z", "E +x", "W -x", "down"};
@@ -3640,6 +3642,20 @@ static bool wPlayerPos(const Img &im, float p[3]) {
 }
 #ifdef MGG_HAS_DOBBY
 static bool camPlayerMem(float p[3]) { return wPlayerPosMem(g_air.im, p); }
+// глаз для «относительной» матрицы: позиция из памяти обновляется раз в тик (20 Гц), а кадр рисуется чаще -> экстраполируем по скорости;
+// «ноги или глаза» решаем только когда игрок не движется по Y (в полёте дробная часть Y ничего не значит)
+static bool camEyePos(float e[3]) {
+    float m[3]; if (!camPlayerMem(m)) return false;
+    static float last[3], vel[3]; static long long lt = 0; static int st = -1; long long now = airNow();
+    bool ch = lt == 0 || __builtin_fabsf(m[0] - last[0]) > 1e-4f || __builtin_fabsf(m[1] - last[1]) > 1e-4f || __builtin_fabsf(m[2] - last[2]) > 1e-4f;
+    if (ch) { long long dt = now - lt; if (lt && dt > 8 && dt < 120) for (int i = 0; i < 3; i++) vel[i] = (m[i] - last[i]) * 1000.f / dt; else for (int i = 0; i < 3; i++) vel[i] = 0; memcpy(last, m, 12); lt = now; }
+    else if (now - lt > 120) vel[0] = vel[1] = vel[2] = 0;
+    if (g_air.eyeCm != 162) st = g_air.eyeCm == 1 ? 1 : 0;
+    else if (st < 0 || __builtin_fabsf(vel[1]) < 0.3f) { float fr = m[1] - __builtin_floorf(m[1]); st = (fr >= 0.45f && fr <= 0.8f) ? 1 : 0; }
+    float t = (float)(now - lt); if (t > 55.f) t = 55.f; if (t < 0.f) t = 0.f; t /= 1000.f;
+    float sp = __builtin_sqrtf(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]); if (sp > 40.f) t = 0.f;      // телепорт/рывок — не экстраполируем
+    e[0] = m[0] + vel[0] * t; e[2] = m[2] + vel[2] * t; e[1] = m[1] + vel[1] * t + (st ? 0.f : 1.62f); return true;
+}
 #endif
 static bool wFov(const Img &im, float &f) {
     std::lock_guard<std::mutex> lk(g_cm);
@@ -4899,12 +4915,12 @@ input,select{padding:3px 5px;margin:1px 0}
 <div class="fn c" onclick="beToggle()"><div class=nm>Block ESP<div class=sub id=bestat>выключен</div></div><div class=sw id=besw></div></div>
 <div id=bechips class=bech></div>
 <div class=zr><button onclick="bpOpen()">＋ Блоки</button><button class=s onclick="bePreset('dungeon')">Данжи</button><button class=s onclick="bePreset('ores')">Руды</button><button class=s onclick="bePreset('chests')">Сундуки</button></div>
-<div class=zr><b>радиус</b><input type=range id=ber min=8 max=64 value=15 oninput="beSet()" style="flex:1"><span id=bervl style="min-width:26px;text-align:right">15</span></div>
+<div class=zr><b>радиус</b><input type=range id=ber min=8 max=65 value=15 oninput="beSet()" style="flex:1"><span id=bervl style="min-width:44px;text-align:right">15</span></div>
 <div class=zr><b>вид</b><select id=bel onchange="beSet()"><option value=0>контур</option><option value=15>лёгкая заливка</option><option value=30>заливка</option><option value=50>сильная заливка</option></select><b>язык</b><select id=beg onchange="beSet()"><option value=ru>RU</option><option value=en>EN</option></select></div>
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Ещё настройки</summary>
 <div class=zr><b>обновление</b><select id=bei onchange="beSet()"><option value=500>0.5 с</option><option value=1000 selected>1 с</option><option value=2000>2 с</option><option value=5000>5 с</option></select><b>линия</b><select id=bet onchange="beSet()"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>6</option></select></div>
 <div class=zr><b>трассеры</b><select id=betr onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><b>подписи</b><select id=belb onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><b>до</b><select id=bem onchange="beSet()"><option value=0>без предела</option><option value=20>20 м</option><option value=50>50 м</option><option value=100>100 м</option></select></div>
-<div class=zr><b>высота</b><input id=bey1 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><b>..</b><input id=bey2 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><b>кадры</b><select id=beq onchange="beSet()"><option value=all>все слоты</option><option value=9>слот 9</option></select></div>
+<div class=zr><b>высота</b><input id=bey1 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><b>..</b><input id=bey2 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:60px"><select id=behm onchange="beSet()"><option value=a>авто ±10</option><option value=u>ULTRA -59..255</option></select><b>кадры</b><select id=beq onchange="beSet()"><option value=all>все слоты</option><option value=9>слот 9</option></select></div>
 </details>
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Диагностика</summary>
 <div class=zr><button class=s onclick="call('cam',{on:2})">Камера (GL)</button><button class=s onclick="call('autopos',{on:1,fresh:1,gm:BE.gm})">Найти позицию заново</button><button class=s onclick="call('autopos',{on:2})">Статус поиска</button></div>
@@ -5385,8 +5401,8 @@ let BE={on:0,r:15,fill:0,lang:'ru',iv:1000,th:2,tr:1,lb:1,md:0,y1:'',y2:'',gm:'a
 const BEPRE={dungeon:['spawner','chest'],ores:['diamond_ore','ancient_debris','emerald_ore','gold_ore','iron_ore','redstone_ore','lapis_ore','coal_ore'],chests:['chest','trapped_chest','ender_chest','barrel','shulker_box']};
 function $i(i){return document.getElementById(i)}
 function beSave(){try{BE.keys=BSEL.slice();BE.col=Object.assign({},BCOL);localStorage.setItem(BEK,JSON.stringify(BE))}catch(e){}}
-function beRead(){BE.r=+v('ber');BE.fill=+v('bel');BE.lang=v('beg');BE.iv=+v('bei');BE.th=+v('bet');BE.tr=+v('betr');BE.lb=+v('belb');BE.md=+v('bem');BE.y1=v('bey1');BE.y2=v('bey2');BE.gm=v('beq');$i('bervl').textContent=BE.r}
-function beUI(){$i('ber').value=BE.r;$i('bervl').textContent=BE.r;$i('bel').value=BE.fill;$i('beg').value=BE.lang;$i('bei').value=BE.iv;$i('bet').value=BE.th;$i('betr').value=BE.tr;$i('belb').value=BE.lb;$i('bem').value=BE.md;$i('bey1').value=BE.y1;$i('bey2').value=BE.y2;$i('beq').value=BE.gm;$i('besw').className='sw'+(BE.on?' on':'');beChips()}
+function beRead(){BE.r=+v('ber');BE.fill=+v('bel');BE.lang=v('beg');BE.iv=+v('bei');BE.th=+v('bet');BE.tr=+v('betr');BE.lb=+v('belb');BE.md=+v('bem');BE.y1=v('bey1');BE.y2=v('bey2');BE.gm=v('beq');BE.hm=v('behm');$i('bervl').textContent=BE.r>64?'ULTRA':BE.r}
+function beUI(){$i('ber').value=BE.r;$i('bervl').textContent=BE.r>64?'ULTRA':BE.r;$i('behm').value=BE.hm||'a';$i('bel').value=BE.fill;$i('beg').value=BE.lang;$i('bei').value=BE.iv;$i('bet').value=BE.th;$i('betr').value=BE.tr;$i('belb').value=BE.lb;$i('bem').value=BE.md;$i('bey1').value=BE.y1;$i('bey2').value=BE.y2;$i('beq').value=BE.gm;$i('besw').className='sw'+(BE.on?' on':'');beChips()}
 function beLoad(){try{Object.assign(BE,JSON.parse(localStorage.getItem(BEK)||'{}'))}catch(e){}BE.on=0;BSEL=(BE.keys||['spawner']).slice();BCOL=Object.assign({},BE.col||{});beUI()}
 function beChips(){BSEL.forEach((k,i)=>{if(!BCOL[k])BCOL[k]=BPAL[i%8]});$i('bechips').innerHTML=BSEL.length?BSEL.map(k=>{const b=BL.find(x=>x[0]==k);return '<span class=bpch><input type=color value="#'+BCOL[k]+'" onchange="BCOL[\''+k+'\']=this.value.slice(1);beSet()"> '+(b?b[2]:k)+' <a onclick="bpToggle(\''+k+'\');beChips();beSet()">✕</a></span>'}).join(''):'<span style="opacity:.6;font-size:12px">блоки не выбраны — нажми «＋ Блоки»</span>'}
 function bePreset(n){BSEL=BEPRE[n].slice();beChips();beSet()}
@@ -5395,7 +5411,7 @@ async function beApply(){
  beSave();if(!BE.on||!BSEL.length)return;
  const o={lang:BE.lang,th:BE.th,fill:BE.fill,tr:BE.tr,lb:BE.lb,md:BE.md};BSEL.forEach((k,i)=>o['c'+i]=BCOL[k]||BPAL[i%8]);
  await api('espstyle',o);
- await api('scaf',{on:7,k:BSEL.join(','),r:BE.r,iv:BE.iv,ylo:BE.y1,yhi:BE.y2,gm:BE.gm,auto:1});
+ await api('scaf',{on:7,k:BSEL.join(','),r:BE.r>64?999:BE.r,iv:BE.iv,ylo:BE.y1,yhi:BE.y2,hm:BE.hm,gm:BE.gm,auto:1});
  await api('scaf',{on:8,m:1});bePoll()}
 async function beToggle(){
  BE.on=BE.on?0:1;$i('besw').className='sw'+(BE.on?' on':'');
@@ -6334,11 +6350,11 @@ static Str route(const Str &path, const Params &q) {
                 Str joined; for (size_t k = 0; k < ks.size(); k++) joined += (k ? "," : "") + ks[k];
                 { std::lock_guard<std::mutex> lk(g_dng.m);
                   g_dng.keys = ks; g_dng.key = joined; g_dng.isT.clear(); g_dng.keyCached = joined;
-                  g_dng.R = (int)std::min<size_t>(96, std::max<size_t>(4, rr)); g_dng.iv = (int)std::min<size_t>(60000, std::max<size_t>(200, decNum(q, "iv", 1000))); g_dng.scanning = false; g_dng.nextAt = 0; g_dng.res.clear(); g_dng.cand.clear(); g_dng.err.clear();
-                  bool autoY = P(q, "ylo").empty() && P(q, "yhi").empty();                   // Y не задан: окно ±радиус вокруг игрока (едет вместе с ним)
-                  g_dng.relY = autoY || P(q, "ry") == "1";
-                  g_dng.yLo = autoY ? -g_dng.R : (int)(P(q, "ylo").empty() ? -64 : atoi(P(q, "ylo").c_str())); g_dng.yHi = autoY ? g_dng.R : (int)(P(q, "yhi").empty() ? 64 : atoi(P(q, "yhi").c_str()));
-                  if (g_dng.yHi < g_dng.yLo) g_dng.yHi = g_dng.yLo; if (g_dng.yHi - g_dng.yLo > 200) g_dng.yHi = g_dng.yLo + 200; }
+                  g_dng.R = rr >= 999 ? 256 : (int)std::min<size_t>(96, std::max<size_t>(4, rr)); g_dng.iv = (int)std::min<size_t>(60000, std::max<size_t>(200, decNum(q, "iv", 1000))); g_dng.scanning = false; g_dng.nextAt = 0; g_dng.res.clear(); g_dng.cand.clear(); g_dng.err.clear();
+                  bool autoY = P(q, "ylo").empty() && P(q, "yhi").empty(); bool ultraY = P(q, "hm") == "u";   // Y не задан: окно ±10 вокруг игрока (едет вместе с ним); hm=u — ULTRA: вся высота -59..255
+                  g_dng.relY = (autoY && !ultraY) || P(q, "ry") == "1";
+                  g_dng.yLo = ultraY ? -59 : autoY ? -10 : (int)(P(q, "ylo").empty() ? -64 : atoi(P(q, "ylo").c_str())); g_dng.yHi = ultraY ? 255 : autoY ? 10 : (int)(P(q, "yhi").empty() ? 64 : atoi(P(q, "yhi").c_str()));
+                  if (g_dng.yHi < g_dng.yLo) g_dng.yHi = g_dng.yLo; if (!ultraY && g_dng.yHi - g_dng.yLo > 200) g_dng.yHi = g_dng.yLo + 200; }
                 g_air.im = im; uintptr_t grv = 0; if (hexNum(q, "gr", grv)) g_vein.getRegion = (im.base + (grv & ~(uintptr_t)1)) | 1;
                 bool allSl = P(q, "gm", "all") != "9";
                 Str te = ensureTicks(im, allSl, decNum(q, "fs", 9)); if (!te.empty()) return te;
