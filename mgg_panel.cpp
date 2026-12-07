@@ -928,16 +928,21 @@ struct Vein {
 };
 static Vein g_vein;
 
+static const Seg *vSegAt(uintptr_t a, size_t n);          // сегмент образа игры по адресу (определено после g_air)
 static uintptr_t veinRegion(uintptr_t gm) {
     uintptr_t pl = 0, reg = 0, vt = 0;
     if (!g_vein.getRegion || gm < 0x10000 || !guarded(&pl, (const void *)(gm + 4), 4) || pl < 0x10000) return 0;   // GameMode+4 = Player*
+    { uintptr_t pvt = 0; const Seg *ps; if (!guarded(&pvt, (const void *)pl, 4) || !(ps = vSegAt(pvt, 8)) || ps->x) return 0; }       // у настоящего Player первое слово — vtable из образа игры; недостроенный объект не трогаем
     reg = ((uintptr_t(*)(uintptr_t))g_vein.getRegion)(pl);
-    return (reg > 0x10000 && guarded(&vt, (const void *)reg, 4) && vt > 0x10000) ? reg : 0;
+    if (!(reg > 0x10000 && guarded(&vt, (const void *)reg, 4) && vt > 0x10000)) return 0;
+    { const Seg *vs = vSegAt(vt, 12); if (!vs || vs->x) return 0; }                    // vtable BlockSource обязана лежать в данных игры, иначе это мусор
+    return reg;
 }
 // BlockSource::getBlock(BlockPos const&) = виртуальный слот 2 (+8 в vtable), возвращает Block*
 static uintptr_t veinBlockAt(uintptr_t reg, const int *p) {
     uintptr_t vt = 0, fn = 0, b = 0; uint32_t t;
     if (!guarded(&vt, (const void *)reg, 4) || !guarded(&fn, (const void *)(vt + 8), 4) || fn < 0x10000) return 0;
+    { const Seg *cs = vSegAt(fn & ~(uintptr_t)1, 4); if (!cs || !cs->x) return 0; }       // getBlock должен лежать в коде игры
     b = ((uintptr_t(*)(uintptr_t, const int *))fn)(reg, p);
     return (b > 0x10000 && guarded(&t, (const void *)b, 4)) ? b : 0;
 }
@@ -1075,6 +1080,7 @@ static bool wPlayerRot(const Img &im, float r[2]);
 static bool wFov(const Img &im, float &f);
 struct AirCfg { Img im; std::atomic<int> scaf{0}, airD{0}, bs{-1}; int eyeCm = 162, ro = 0, yo = 0; std::atomic<int> fbN{0}, bridge{1}, rad{0}; int fbLeft = 0, fbPos[3] = {0,0,0}, fbFace = 1; float lp[3] = {0,0,0}; long long lpT = 0; bool lpOk = false; float lvl = 0; bool lvlOk = false; long long pl[24]; int pc[24][3]; uintptr_t snap[3][16]; bool snapOk[3] = {false, false, false}; bool have = false; long long last = 0; Str info; };
 static AirCfg g_air;
+static const Seg *vSegAt(uintptr_t a, size_t n) { return segAt(g_air.im, a, n); }
 static bool g_airOn() { return g_air.scaf.load() + g_air.airD.load() > 0; }
 static long long airNow() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
 static void airCall(uintptr_t gm, int bs, const int c[3], int face) {
@@ -2782,6 +2788,43 @@ static Str wFields(uintptr_t base, const std::vector<WField> &fs) {
 // =====================================================================================================================
 struct CamSnap { float R[4][4]; float eye[3], fwd[3], right[3], up[3]; float fovY, asp; bool rel, flipY; long long t; int W, H; bool synth; };
 struct CamCand { float fwd[3], eye[3], fovY, asp, pitch, yaw, score, rotErr; bool rel, chosen, main; int cnt; };
+// ---- Защита от краш-цикла. Перед рискованным этапом в файл пишется «этап в процессе»; если игра упала, при следующем запуске этап помечается отключённым,
+// а в файл «хлебных крошек» остаются последние шаги — их можно прочитать кнопкой «Что было перед крашем».
+struct Guard { bool loaded = false; int pend = 0, dis = 0; Str prevBc, note; std::vector<Str> ring; std::mutex m; };
+static Guard g_gd;
+static Str guardFile() { return dataDir() + "/mgg_guard.txt"; }
+static Str bcFile() { return dataDir() + "/mgg_bc.txt"; }
+static void guardWriteLocked() { FILE *f = fopen(guardFile().c_str(), "w"); if (!f) return; fprintf(f, "%d %d\n", g_gd.pend, g_gd.dis); fflush(f); fclose(f); }
+static void guardLoad() {
+    std::lock_guard<std::mutex> lk(g_gd.m); if (g_gd.loaded) return; g_gd.loaded = true;
+    int p0 = 0, d0 = 0; if (FILE *f = fopen(guardFile().c_str(), "r")) { if (fscanf(f, "%d %d", &p0, &d0) != 2) { p0 = 0; d0 = 0; } fclose(f); }
+    if (FILE *f = fopen(bcFile().c_str(), "r")) { char b[256]; while (fgets(b, sizeof b, f)) g_gd.prevBc += b; fclose(f); }
+    g_gd.dis = d0;
+    if (p0) {
+        int add = (p0 & 3) ? 3 : (p0 & 4) ? 4 : (p0 & 8) ? 8 : 0;                       // ImGui и шрифт отключаются вместе; дальше GL-хуки; дальше хук кадра
+        g_gd.dis |= add;
+        g_gd.note = Str("ПРОШЛЫЙ ЗАПУСК УПАЛ во время этапов: ") + ((p0 & 1) ? "шрифт " : "") + ((p0 & 2) ? "ImGui " : "") + ((p0 & 4) ? "GL-хуки " : "") + ((p0 & 8) ? "хук кадра " : "") + "→ отключено: " + ((add & 3) ? "рисование ImGui (ESP рисует Java-вью) " : "") + ((add & 4) ? "GL-хуки матриц (камера из памяти) " : "") + ((add & 8) ? "хук кадра " : "") + "\n";
+    }
+    g_gd.pend = 0; guardWriteLocked();
+    if (FILE *f = fopen(bcFile().c_str(), "w")) fclose(f);
+}
+static void guardBegin(int bit) { guardLoad(); std::lock_guard<std::mutex> lk(g_gd.m); g_gd.pend |= bit; guardWriteLocked(); }
+static void guardEnd(int bit) { std::lock_guard<std::mutex> lk(g_gd.m); if (g_gd.pend & bit) { g_gd.pend &= ~bit; guardWriteLocked(); } }
+static bool guardOff(int bit) { guardLoad(); std::lock_guard<std::mutex> lk(g_gd.m); return (g_gd.dis & bit) != 0; }
+static void bc(const char *msg) {
+    guardLoad(); std::lock_guard<std::mutex> lk(g_gd.m);
+    char b[200]; snprintf(b, sizeof b, "%lld %s", (long long)airNow(), msg); g_gd.ring.push_back(b); if (g_gd.ring.size() > 10) g_gd.ring.erase(g_gd.ring.begin());
+    FILE *f = fopen(bcFile().c_str(), "w"); if (!f) return; for (const Str &l : g_gd.ring) fprintf(f, "%s\n", l.c_str()); fflush(f); fclose(f);
+}
+static Str guardReport() {
+    guardLoad(); std::lock_guard<std::mutex> lk(g_gd.m);
+    Str o = g_gd.note.empty() ? Str("краша с прошлого запуска нет\n") : g_gd.note;
+    char b[200]; snprintf(b, sizeof b, "сейчас отключено защитой: ImGui/шрифт %s, GL-хуки %s, хук кадра %s\n", (g_gd.dis & 3) ? "ДА" : "нет", (g_gd.dis & 4) ? "ДА" : "нет", (g_gd.dis & 8) ? "ДА" : "нет"); o += b;
+    if (!g_gd.prevBc.empty()) o += "последние шаги прошлого запуска:\n" + g_gd.prevBc;
+    return o;
+}
+typedef void (*GlGetIvFn)(unsigned, int *); typedef void (*GlBindFbFn)(unsigned, unsigned); typedef unsigned (*GlGetErrFn)();
+static GlGetIvFn g_glGetIv = nullptr; static GlBindFbFn g_glBindFb = nullptr; static GlGetErrFn g_glGetErr = nullptr;
 struct GlCam {
     std::atomic<int> on{0}; std::mutex m; CamSnap s; bool valid = false; long long okT = 0;
     int nSeen = 0, nOk = 0; unsigned long long swaps = 0, frames = 0; Str hookInfo, why; bool installed = false; bool flipY = false;
@@ -2955,7 +2998,7 @@ static void camFrame(void *dpy, void *surf) {
     if (!g_cam.on.load()) return;
     int W = 0, H = 0; if (g_eglQuery) { g_eglQuery(dpy, surf, 0x3057, &W); g_eglQuery(dpy, surf, 0x3056, &H); }
     int n = g_glCnt.exchange(0); if (n > GLB_MAX) n = GLB_MAX;
-    g_cam.swaps++;
+    g_cam.swaps++; if (g_cam.swaps == 150) { guardEnd(4); guardEnd(8); bc("camera: 150 frames ok"); }
     camEval(n, W, H);
 #ifdef MGG_HAS_IMGUI
     if (W > 0 && H > 0) espDraw(W, H);
@@ -2970,20 +3013,23 @@ static void *camSym(const char *name) {
 }
 static Str camStart() {                                         // повторные вызовы безопасны
     if (g_cam.installed) { g_cam.on = 1; return ""; }
+    bc("camStart: begin");
     Str info; char t[160];
     typedef void *(*GetProcFn)(const char *); GetProcFn gp = (GetProcFn)camSym("eglGetProcAddress");
     g_eglQuery = (EglQueryFn)camSym("eglQuerySurface");
+    g_glGetIv = (GlGetIvFn)camSym("glGetIntegerv"); g_glBindFb = (GlBindFbFn)camSym("glBindFramebuffer"); g_glGetErr = (GlGetErrFn)camSym("glGetError");
     void *um[3] = {nullptr, nullptr, nullptr}, *bs[3] = {nullptr, nullptr, nullptr};
     int nu = 0, nb = 0;
     auto add = [](void **arr, int &n, int cap, void *p) { if (!p) return; for (int i = 0; i < n; i++) if (arr[i] == p) return; if (n < cap) arr[n++] = p; };
     add(um, nu, 3, camSym("glUniformMatrix4fv")); if (gp) add(um, nu, 3, gp("glUniformMatrix4fv"));
     add(bs, nb, 3, camSym("glBufferSubData")); if (gp) add(bs, nb, 3, gp("glBufferSubData"));
-    Str se = swapEnsure(); if (!se.empty()) return "хук eglSwapBuffers: " + se;
+    bc("camStart: swap hook"); Str se = swapEnsure(); if (!se.empty()) return "хук eglSwapBuffers: " + se;
     info += "eglSwapBuffers: хук стоит (общий с FPS-монитором)\n";
     g_cam.on = 1;                                                // до хуков: чтобы первый же вызов начал собирать
     static void *umRep[3] = {(void *)&glUM4Hook<0>, (void *)&glUM4Hook<1>, (void *)&glUM4Hook<2>};
     static void *bsRep[3] = {(void *)&glBSDHook<0>, (void *)&glBSDHook<1>, (void *)&glBSDHook<2>};
     int umOk = 0;
+    const bool noGl = guardOff(4); if (noGl) { info += "GL-хуки матриц ОТКЛЮЧЕНЫ защитой (прошлый запуск упал на них): камера берётся из позиции и поворота памяти\n"; nu = 0; nb = 0; } else guardBegin(4);
     for (int i = 0; i < nu; i++) {
         if (fpsItUnsafe((uintptr_t)um[i])) { snprintf(t, sizeof t, "glUniformMatrix4fv#%d @%p: пропущен (IT-блок в начале, хук небезопасен)\n", i, um[i]); info += t; continue; }
         int r = MGG_HOOK(um[i], umRep[i], &g_glUM4Orig[i]); snprintf(t, sizeof t, "glUniformMatrix4fv#%d @%p: %s\n", i, um[i], r == 0 ? "ok" : "НЕ ВСТАЛ"); info += t; if (r != 0) g_glUM4Orig[i] = nullptr; else umOk++;
@@ -2992,7 +3038,8 @@ static Str camStart() {                                         // повтор�
         if (fpsItUnsafe((uintptr_t)bs[i])) { snprintf(t, sizeof t, "glBufferSubData#%d @%p: пропущен (IT-блок)\n", i, bs[i]); info += t; continue; }
         int r = MGG_HOOK(bs[i], bsRep[i], &g_glBSDOrig[i]); snprintf(t, sizeof t, "glBufferSubData#%d @%p: %s\n", i, bs[i], r == 0 ? "ok" : "НЕ ВСТАЛ"); info += t;
     }
-    g_cam.hookInfo = info; g_cam.installed = true;
+    bc("camStart: gl hooks done"); g_cam.hookInfo = info; g_cam.installed = true;
+    if (noGl) return "";
     if (!umOk && !nb) return "ни один GL-хук не встал:\n" + info;
     return "";
 }
@@ -3113,13 +3160,16 @@ static void espLine(ImDrawList *dl, const CamSnap &c, const float A[3], const fl
 }
 static void espDraw(int W, int H) {
     int mode = g_espN.load(); if (!mode) return;
+    if (guardOff(2)) { g_espNativeOk = 0; return; }                         // ImGui отключён защитой: ESP рисует Java-вью
     if (!g_imInit) {
+        guardBegin(2); bc("espDraw: imgui init");
         IMGUI_CHECKVERSION(); ImGui::CreateContext(); ImGuiIO &io = ImGui::GetIO(); io.IniFilename = nullptr; io.LogFilename = nullptr;
-        { static const char *fonts[] = {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf", "/system/fonts/NotoSansCyrillic-Regular.ttf", "/system/fonts/SourceSansPro-Regular.ttf", "/system/fonts/Roboto[wdth,wght].ttf"};
+        if (!guardOff(1)) { guardBegin(1); bc("espDraw: font load");
+          static const char *fonts[] = {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf", "/system/fonts/NotoSansCyrillic-Regular.ttf", "/system/fonts/SourceSansPro-Regular.ttf", "/system/fonts/Roboto[wdth,wght].ttf"};
           ImFont *fnt = nullptr; for (const char *fp : fonts) { if (access(fp, R_OK) != 0) continue; fnt = io.Fonts->AddFontFromFileTTF(fp, 20.f, nullptr, io.Fonts->GetGlyphRangesCyrillic()); if (fnt) break; }
-          if (fnt) g_fontCyr = 1; else io.Fonts->AddFontDefault(); }
+          if (fnt) g_fontCyr = 1; else io.Fonts->AddFontDefault(); bc("espDraw: font loaded"); } else io.Fonts->AddFontDefault();
         if (!ImGui_ImplOpenGL3_Init("#version 300 es")) { g_espNativeOk = 0; g_espN = 0; return; }
-        g_imInit = true; g_imLast = airNow(); g_espNativeOk = 1;
+        g_imInit = true; g_imLast = airNow(); g_espNativeOk = 1; bc("espDraw: imgui init ok");
     }
     ImGuiIO &io = ImGui::GetIO(); long long now = airNow(); float dt = (now - g_imLast) / 1000.f; g_imLast = now; if (dt < 0.001f) dt = 0.001f; if (dt > 0.1f) dt = 0.1f;
     io.DisplaySize = ImVec2((float)W, (float)H); io.DeltaTime = dt;
@@ -3170,7 +3220,13 @@ static void espDraw(int W, int H) {
         char t[160]; if (hc) snprintf(t, sizeof t, "ESP %s%s fov %.0f asp %.2f  targets %d/%d behind %d", c.synth ? "SYN " : "", c.rel ? "rel" : "abs", c.fovY, c.asp, shown, total, behind); else snprintf(t, sizeof t, "ESP: no camera yet (press Auto, then turn the camera)");
         dl->AddText(ImVec2(8, 8), IM_COL32(255, 255, 255, 230), t);
     }
-    ImGui::Render(); ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    ImGui::Render();
+    int prevFb = 0; if (g_glGetIv) g_glGetIv(0x8CA6, &prevFb);               // рисуем только в экранный буфер: если игра оставила offscreen-буфер, не портим её текстуры (HUD)
+    if (g_glBindFb && prevFb != 0) g_glBindFb(0x8D40, 0);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    if (g_glBindFb && prevFb != 0) g_glBindFb(0x8D40, (unsigned)prevFb);
+    if (g_glGetErr) { for (int i = 0; i < 8 && g_glGetErr(); i++) {} }       // сбросить ошибки GL, чтобы игра не приняла их за свои
+    static int drawn = 0; drawn++; if (drawn == 1) bc("espDraw: first frame drawn"); if (drawn == 150) { guardEnd(1); guardEnd(2); bc("espDraw: 150 frames ok"); }
 }
 #endif
 #endif
@@ -3194,6 +3250,9 @@ static void gmaTick(uintptr_t a0) {
     uintptr_t vt = 0; if (a0 < 0x10000 || !guarded(&vt, (const void *)a0, 4)) return;
     bool ok = false; for (uintptr_t b : g_gmaVt) if (b == vt) { ok = true; break; }      // this должен быть объектом семейства GameMode, а не чужого класса с общей функцией
     if (!ok) return;
+    { static std::atomic<int> tt{0}; static std::atomic<long long> ttT{0}; int tid = (int)gettid(), cur = tt.load();
+      if (cur != tid) { if (cur != 0 && t - ttT.load() < 2000) return; tt = tid; }                // первый вызывающий поток = игровой; чужие потоки игнорируем
+      ttT = t; }
     in = true; g_gmaLast = t; g_gmaTicks++;
     airFrame(a0);
     in = false;
@@ -4840,7 +4899,8 @@ input,select{padding:3px 5px;margin:1px 0}
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Диагностика</summary>
 <div class=zr><button class=s onclick="call('cam',{on:2})">Камера (GL)</button><button class=s onclick="call('autopos',{on:1,fresh:1,gm:BE.gm})">Найти позицию заново</button><button class=s onclick="call('autopos',{on:2})">Статус поиска</button></div>
 <div class=zr><button class=s onclick="call('scaf',{on:8,m:2})">Тест ESP</button><button class=s onclick="call('scaf',{on:8,m:1,dbg:1})">Отладка в углу</button><button class=s onclick="call('scaf',{on:7})">Список находок</button></div>
-<div class=zr><button class=s onclick="call('gmall',{on:1})">Все слоты вкл</button><button class=s onclick="call('gmall',{on:0})">Выкл</button><button class=s onclick="call('gmall',{on:2})">Вызовы по слотам</button></div></details>
+<div class=zr><button class=s onclick="call('gmall',{on:1})">Все слоты вкл</button><button class=s onclick="call('gmall',{on:0})">Выкл</button><button class=s onclick="call('gmall',{on:2})">Вызовы по слотам</button></div>
+<div class=zr><button class=s onclick="call('crashinfo',{})">Что было перед крашем</button><button class=s onclick="call('crashinfo',{reset:1})">Сбросить защиту</button></div></details>
 </div>
 <div class=card><h3>Слоты GameMode</h3>
 <div class=zr><b>класс</b><select id=vtc><option>GameMode</option><option>LocalPlayer</option><option>Player</option><option>Mob</option><option>Actor</option></select><b>слоты</b><input id=vta value=0 style="width:44px"><b>..</b><input id=vtb value=14 style="width:44px"></div>
@@ -5648,6 +5708,7 @@ static void fpsLimit() {                                             // досы
     else next = now + step;                                          // первый кадр или отстали: не догоняем
 }
 static uintptr_t swapHook(void *d, void *s) {
+    { static int sf = 0; if (++sf == 150) { guardEnd(8); bc("swap hook: 150 frames ok"); } }          // хук кадра пережил 150 кадров: этап «в процессе» снят
     camFrame(d, s);                                                // камера из GL + рисование ESP (в этом же кадре)
     fpsLimit();
     if (g_fpsOn.load(std::memory_order_relaxed)) {
@@ -5694,6 +5755,8 @@ static bool fpsItUnsafe(uintptr_t fn) {                              // Thumb-ф
 #ifdef MGG_HAS_DOBBY
 static Str swapEnsure() {                                           // "" = хук стоит
     if (g_swapOrig) return "";
+    if (guardOff(8)) return "хук кадра отключён защитой (прошлый запуск упал при его установке)\n";
+    guardBegin(8); bc("swapEnsure: install eglSwapBuffers hook");
     void *sym = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
     if (!sym) { void *h = dlopen("libEGL.so", RTLD_NOW); if (h) sym = dlsym(h, "eglSwapBuffers"); }
     if (!sym) return "eglSwapBuffers не найден\n";
@@ -6283,7 +6346,7 @@ static Str route(const Str &path, const Params &q) {
             int m = (int)std::min<size_t>(decNum(q, "m", 0), 3); if (m == 3) m = 1;
             g_espOn = m; g_espN = m; g_air.im = im; if (!P(q, "dbg").empty()) g_espDbg = P(q, "dbg") == "1" ? 1 : 0;
             if (!P(q, "ro").empty()) g_air.ro = atoi(P(q, "ro").c_str()) ? 1 : 0;
-            if (!m) return "ESP выключен\n";
+            if (!m) { guardEnd(1); guardEnd(2); return "ESP выключен\n"; }
             Str ce = camStart();
             if (!g_au.on.load()) { Params aq; aq["on"] = "1"; aq["gm"] = "all"; (void)auRoute(im, aq); }       // позиция и поворот ищутся сами
 #ifdef MGG_HAS_IMGUI
@@ -6309,6 +6372,10 @@ static Str route(const Str &path, const Params &q) {
         g_air.bs = bi; g_air.scaf = 1;
         if (P(q, "gm", "all") != "9") { Str ge = gmaInstall(im); (void)ge; }       // кадры ещё и со всех слотов GameMode
         return "включено: Scaffold. Поставь один блок руками, чтобы игра отдала параметры, дальше ставит сам.\n";
+    }
+    if (path == "crashinfo") {                                     // reset=1 снять отключения защиты
+        if (P(q, "reset") == "1") { guardLoad(); std::lock_guard<std::mutex> lk(g_gd.m); g_gd.dis = 0; g_gd.pend = 0; g_gd.note.clear(); guardWriteLocked(); return "защита сброшена: при следующем включении ESP всё попробуется заново\n"; }
+        return guardReport();
     }
     if (path == "espstyle") return espStyleRoute(q);
     if (path == "cam") {                                           // камера из GL: on=1 включить, on=0 выключить, on=2 отчёт
@@ -6441,7 +6508,7 @@ static Str route(const Str &path, const Params &q) {
         return "режим обновлён\n";
     }
 #else
-    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "gmscan" || path == "gmres" || path == "autopos" || path == "gmall" || path == "cam" || path == "espstyle" || path == "esp" || path == "matrep" || path == "vtdump" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
+    if (path == "hooks" || path == "hook" || path == "hookset" || path == "unhook" || path == "hooksave" || path == "hookload" || path == "hookclear" || path == "zone" || path == "place" || path == "bplace" || path == "wallres" || path == "gmscan" || path == "gmres" || path == "autopos" || path == "gmall" || path == "cam" || path == "espstyle" || path == "crashinfo" || path == "esp" || path == "matrep" || path == "vtdump" || path == "scaf" || path == "tick" || path == "vein" || path == "gmslots" || path == "prelist" || path == "pre")
         return "эта сборка без Dobby: хуки недоступны (поиск, xref, hex и патчи работают)\n";
 #endif
     return "неизвестный маршрут\n";
