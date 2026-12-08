@@ -2873,7 +2873,7 @@ struct GlCam {
     std::atomic<int> on{0}; std::mutex m; CamSnap s; bool valid = false; long long okT = 0;
     int nSeen = 0, nOk = 0; unsigned long long swaps = 0, frames = 0; Str hookInfo, why; bool installed = false; bool flipY = false;
     CamSnap prev; bool hasPrev = false;
-    std::vector<CamCand> cands; float lastFov = 0, lastAsp = 0; bool lastSynth = false; float lastRatio = 1.f, posErr = -1.f;
+    std::vector<CamCand> cands; float lastFov = 0, lastAsp = 0; bool lastSynth = false; float lastRatio = 1.f, posErr = -1.f; Str trkInfo; int calib = -1; float projFov = 0.f;   // calib: -1 учусь (покрути камеру), 1 найдена вращающаяся камера мира, 0 вращающейся нет (камера из памяти)
 };
 static GlCam g_cam;
 static const int GLB_MAX = 192;
@@ -2960,7 +2960,14 @@ static float camFovSetting() {
 // Главная камера кадра. Мировая матрица (вид*проекция) уходит в видеокарту на КАЖДЫЙ отрисованный чанк, поэтому её присылают десятки раз за кадр; матрица руки, облаков и
 // прочего — один-два раза. Матрицы со сходным направлением/FOV/пропорциями собираются в кластеры, побеждает кластер с наибольшим числом отправок.
 // Поворот из памяти теперь не выбирает камеру (раньше выбирал — и замыкался на матрице без наклона), а только разрешает ничью.
+// Слежение за матрицами между кадрами. Камера мира поворачивается вместе с игроком, а рука, «чистая» проекция, небо и интерфейс остаются на месте.
+// Раньше главную выбирали по числу отправок и по совпадению с поворотом из памяти, а тот сам привязывался по матрице — получался замкнутый круг,
+// и ESP «залипал» на неподвижной матрице: рамки стояли на экране и не реагировали на повороты.
+struct CamTrk { float fwd[3], fov, asp, acc; int age; long long seen; bool fixed, world; };
+static std::vector<CamTrk> g_trk;                                        // трогает только поток рендера (camEval)
+static std::atomic<bool> g_trkReset{false};                              // просьба из панели: забыть выученные матрицы
 static void camEval(int n, int W, int H) {
+    if (g_trkReset.exchange(false)) g_trk.clear();
     const float fset = camFovSetting();
     static float uniq[GLB_MAX][16]; static int ucnt[GLB_MAX]; int nu = 0, seen = 0, ok = 0; long long now = airNow();
     for (int i = 0; i < n && i < GLB_MAX; i++) {
@@ -2993,9 +3000,28 @@ static void camEval(int n, int W, int H) {
         if (cl[i] < 0) { cl[i] = (int)rep.size(); rep.push_back((int)i); wt.push_back(0.f); }
         wt[cl[i]] += (float)(cs[i].cnt > 300 ? 300 : cs[i].cnt);
     }
+    std::vector<float> w0 = wt;                                          // вес до поправок: по нему выбираем «чистую» проекцию
+    std::vector<int> tk(wt.size(), -1);
+    {   g_trk.erase(std::remove_if(g_trk.begin(), g_trk.end(), [&](const CamTrk &t) { return now - t.seen > 1500; }), g_trk.end());
+        if (g_trk.size() > 40) g_trk.erase(g_trk.begin(), g_trk.begin() + (g_trk.size() - 40));
+        std::vector<char> used(g_trk.size(), 0);
+        for (size_t c = 0; c < wt.size(); c++) { const CamCand &r0 = cs[rep[c]]; int bk = -1; float ba = 1e9f;
+            for (size_t k = 0; k < g_trk.size(); k++) { const CamTrk &t = g_trk[k]; if (used[k] || __builtin_fabsf(t.fov - r0.fovY) > 2.5f || __builtin_fabsf(t.asp - r0.asp) > 0.05f) continue;
+                float an = camAng(r0.fwd, t.fwd); if (an < 25.f && an < ba) { ba = an; bk = (int)k; } }
+            if (bk < 0) { CamTrk t; memcpy(t.fwd, r0.fwd, 12); t.fov = r0.fovY; t.asp = r0.asp; t.acc = 0.f; t.age = 1; t.seen = now; t.fixed = t.world = false; g_trk.push_back(t); used.push_back(1); bk = (int)g_trk.size() - 1; }
+            else { CamTrk &t = g_trk[bk]; t.acc = t.acc * 0.97f + ba; t.age++; memcpy(t.fwd, r0.fwd, 12); t.fov = r0.fovY; t.asp = r0.asp; t.seen = now; used[bk] = 1; }
+            tk[c] = bk; }
+        float maxAcc = 0.f; for (size_t c = 0; c < tk.size(); c++) if (tk[c] >= 0 && g_trk[tk[c]].acc > maxAcc) maxAcc = g_trk[tk[c]].acc;
+        const bool turning = maxAcc > 5.f;                                // кто-то заметно вращается (игрок крутит камеру)
+        for (size_t c = 0; c < tk.size(); c++) { if (tk[c] < 0) continue; CamTrk &t = g_trk[tk[c]];
+            if (t.acc > 3.f && t.age > 5) { t.world = true; t.fixed = false; }
+            else if (turning && t.age > 25 && t.acc < 0.4f) { t.fixed = true; t.world = false; } }
+    }
     { float lf, la; { std::lock_guard<std::mutex> lk0(g_cam.m); lf = g_cam.hasPrev ? g_cam.lastFov : 0.f; la = g_cam.lastAsp; }
       for (size_t c = 0; c < wt.size(); c++) { const CamCand &r0 = cs[rep[c]]; if (lf > 0.f && __builtin_fabsf(r0.fovY - lf) < 15.f && __builtin_fabsf(r0.asp - la) < 0.1f) wt[c] *= 1.3f;
-        if (hasRot && r0.rotErr >= 0) { if (r0.rotErr < 6.f) wt[c] *= 3.f; else if (r0.rotErr > 25.f) wt[c] *= 0.25f; }
+        const CamTrk *tr = tk[c] >= 0 ? &g_trk[tk[c]] : nullptr; const bool known = tr && (tr->fixed || tr->world);
+        if (tr && tr->fixed) wt[c] *= 0.02f; else if (tr && tr->world) wt[c] *= 3.f + (tr->acc > 40.f ? 40.f : tr->acc) * 0.3f;
+        if (hasRot && r0.rotErr >= 0 && !known) { if (r0.rotErr < 6.f) wt[c] *= 3.f; else if (r0.rotErr > 25.f) wt[c] *= 0.25f; }
         if (fset > 0.f) { float rr = r0.fovY / fset; if (rr > 0.85f && rr < 1.4f) wt[c] *= 1.5f; else if (rr < 0.6f || rr > 2.2f) wt[c] *= 0.4f; }     // FOV мира близок к настройке (с запасом на бег/полёт); у руки/неба он другой
         if (W > 0 && H > 0 && __builtin_fabsf(r0.asp - (float)W / H) > 0.25f * ((float)W / H)) wt[c] *= 0.3f; } }
     int mc = -1;
@@ -3014,8 +3040,13 @@ static void camEval(int n, int W, int H) {
         if (W > 0 && H > 0) { float da = __builtin_fabsf(cs[i].asp - (float)W / H) / ((float)W / H); if (da < 0.1f) sc += 3.f; }
         if (sc > bs) { bs = sc; bi = (int)i; }
     }
+    int calib = -1; float projFov = 0.f; bool worldMissing = false;
+    if (mc >= 0 && tk[mc] >= 0) calib = g_trk[tk[mc]].world ? 1 : g_trk[tk[mc]].fixed ? 0 : -1;
+    { float bw = 0.f; for (size_t c = 0; c < tk.size(); c++) if (tk[c] >= 0 && g_trk[tk[c]].fixed && w0[c] > bw) { bw = w0[c]; projFov = cs[rep[c]].fovY; } }   // FOV неподвижной матрицы = проекция кадра, уже с множителем бега/полёта
+    if (bi >= 0 && calib == 0) { if (projFov < 4.f) projFov = cs[bi].fovY; worldMissing = true; bi = -1; }   // выбранная матрица неподвижна: это не камера мира, берём позу из памяти
     std::lock_guard<std::mutex> lk(g_cam.m);
-    g_cam.nSeen = seen; g_cam.nOk = ok; g_cam.frames++;
+    g_cam.nSeen = seen; g_cam.nOk = ok; g_cam.frames++; g_cam.calib = calib; g_cam.projFov = projFov;
+    if (g_cam.frames % 20 == 1) { Str ti; char tb[140]; int kk = 0; for (const CamTrk &t : g_trk) { if (kk++ >= 8) break; snprintf(tb, sizeof tb, " матрица fov %.1f asp %.2f, кадров %d, вращение %.1f: %s\n", t.fov, t.asp, t.age, t.acc, t.world ? "ВРАЩАЕТСЯ С КАМЕРОЙ (мир)" : t.fixed ? "неподвижная (рука/проекция)" : "пока неясно"); ti += tb; } g_cam.trkInfo = ti; }
     g_cam.cands = cs; if (bi >= 0) g_cam.cands[bi].chosen = true;
     if (bi >= 0) {
         CamSnap &sn = ss[bi]; g_cam.lastFov = sn.fovY; g_cam.lastAsp = sn.asp;
@@ -3032,9 +3063,10 @@ static void camEval(int n, int W, int H) {
         g_cam.s = sn; g_cam.prev = sn; g_cam.hasPrev = true; g_cam.valid = true; g_cam.okT = now; g_cam.lastSynth = false; return;
     }
     // матриц нет вообще: строим камеру из позиции/поворота памяти + последний известный FOV (или 70°)
-    CamSnap sy; float fov = fset > 0.f ? fset * g_cam.lastRatio : (g_cam.lastFov > 4.f ? g_cam.lastFov : 70.f), asp = (W > 0 && H > 0) ? (float)W / H : (g_cam.lastAsp > 0.3f ? g_cam.lastAsp : 2.f);
+    CamSnap sy; float fov = projFov > 4.f ? projFov : fset > 0.f ? fset * g_cam.lastRatio : (g_cam.lastFov > 4.f ? g_cam.lastFov : 70.f), asp = (W > 0 && H > 0) ? (float)W / H : (g_cam.lastAsp > 0.3f ? g_cam.lastAsp : 2.f);
     if (fov > 175.f) fov = 175.f; if (fov < 5.f) fov = 5.f;
     if (hasRot && hasMem && camSynth(sy, W, H, fov, asp)) { sy.t = now; g_cam.s = sy; g_cam.valid = true; g_cam.okT = now; g_cam.lastSynth = true; return; }
+    if (worldMissing) g_cam.valid = false;                            // камеры мира нет, а поза из памяти недоступна: лучше ничего не рисовать, чем рисовать неправильно
     if (g_cam.valid && now - g_cam.okT > 1500) g_cam.valid = false;
 }
 static bool camSnap(CamSnap &o) {
@@ -3129,6 +3161,7 @@ static Str camReport() {
         snprintf(t, sizeof t, " %s#%d x%d %s%s fov %.1f asp %.2f pitch %.1f yaw %.1f eye %.1f %.1f %.1f вес кластера %.0f%s\n", c.chosen ? "*" : " ", k, c.cnt, c.main ? "ГЛАВНАЯ " : "", c.rel ? "rel" : "abs", c.fovY, c.asp, c.pitch, c.yaw, c.eye[0], c.eye[1], c.eye[2], c.score, c.rotErr >= 0 ? (" расхождение с поворотом памяти " + std::to_string((int)c.rotErr) + "°").c_str() : "");
         o += t;
     }
+    o += Str("выбор камеры: ") + (g_cam.calib == 1 ? "вращающаяся матрица мира найдена" : g_cam.calib == 0 ? "ВРАЩАЮЩЕЙСЯ МАТРИЦЫ МИРА НЕТ, камера строится из позиции и поворота памяти (FOV берётся от неподвижной проекции)" : "учусь: покрути камеру") + "\n" + g_cam.trkInfo;
     if (g_cam.valid && airNow() - g_cam.okT < 700) {
         const CamSnap &s = g_cam.s;
         snprintf(t, sizeof t, "ИТОГ: %s, %s, FOV %.1f° (в настройках %.0f, множитель %.2f: бег/полёт/зум), пропорции %.2f (экран %dx%d), Y %s\n", s.synth ? "камера СОБРАНА из позиции+поворота памяти (подходящей матрицы нет)" : "матрица кадра", s.rel ? "относительно камеры" : "мировая", s.fovY, g_fovSet.load(), g_fovRatio.load(), s.asp, s.W, s.H, s.flipY ? "перевёрнут" : "обычный"); o += t;
@@ -3146,8 +3179,8 @@ static Str camReport() {
 
 #ifdef MGG_HAS_DOBBY
 // ---- ESP: общие данные целей (финдер) + вывод в Java-вью (запасной путь) + рисование ImGui прямо в кадре игры
-struct EspStyle { uint32_t col[8]; float th; int fill, tracers, labels, maxd, lang; };      // lang: 0 English, 1 Русский (если в системе нашёлся шрифт с кириллицей)
-static EspStyle g_es = {{0x00FF78, 0xFFC828, 0x50C8FF, 0xFF5A5A, 0xC878FF, 0xFFFFFF, 0xFF8C00, 0xA0FF00}, 2.f, 0, 1, 1, 0, 1};
+struct EspStyle { uint32_t col[8]; float th; int fill, tracers, labels, maxd, lang, arrows, fade, info; };      // lang: 0 English, 1 Русский (если в системе нашёлся шрифт с кириллицей)
+static EspStyle g_es = {{0x00FF78, 0xFFC828, 0x50C8FF, 0xFF5A5A, 0xC878FF, 0xFFFFFF, 0xFF8C00, 0xA0FF00}, 2.f, 0, 1, 1, 0, 1, 1, 1, 1};
 static std::atomic<int> g_fontCyr{0};
 struct EspName { const char *key, *en, *ru; };
 static const EspName kEspNames[] = {                             // заготовки; для своих имён подпись остаётся как введено
@@ -3179,6 +3212,9 @@ static Str espStyleRoute(const Params &q) {
     if (!P(q, "tr").empty()) g_es.tracers = P(q, "tr") == "1";
     if (!P(q, "lb").empty()) g_es.labels = P(q, "lb") == "1";
     if (!P(q, "md").empty()) g_es.maxd = (int)std::min<size_t>(500, decNum(q, "md", 0));
+    if (!P(q, "ar").empty()) g_es.arrows = P(q, "ar") == "1";          // стрелки к целям за краем экрана и сзади
+    if (!P(q, "fd").empty()) g_es.fade = P(q, "fd") == "1";            // дальние рамки бледнее
+    if (!P(q, "inf").empty()) g_es.info = P(q, "inf") == "1";          // строка «ближайшая цель»
     return "стиль ESP применён\n";
 }
 struct EspItem { float x, y, z; int k, n; };
@@ -3259,20 +3295,26 @@ static void espDraw(int W, int H) {
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     CamSnap c; bool hc = camSnap(c);
     unsigned pal[8]; for (int i = 0; i < 8; i++) pal[i] = IM_COL32((g_es.col[i] >> 16) & 255, (g_es.col[i] >> 8) & 255, g_es.col[i] & 255, 255);
-    int shown = 0, total = 0, behind = 0;
+    int shown = 0, total = 0, behind = 0; bool haveNear = false; float nearD = 0.f, nearAng = 0.f; Str nearName;
     if (hc) {
         float eye[3]; bool he = espEye(c, eye);
         std::vector<EspItem> it; std::vector<Str> keys;
         if (mode == 2 && he) espTestItems(it, keys, eye); else espTargets(it, keys, eye, he);
         if (he) std::sort(it.begin(), it.end(), [&](const EspItem &a, const EspItem &b) { float da = (a.x - eye[0]) * (a.x - eye[0]) + (a.y - eye[1]) * (a.y - eye[1]) + (a.z - eye[2]) * (a.z - eye[2]), db = (b.x - eye[0]) * (b.x - eye[0]) + (b.y - eye[1]) * (b.y - eye[1]) + (b.z - eye[2]) * (b.z - eye[2]); return da < db; });
-        total = (int)it.size(); int labN = 0;
+        total = (int)it.size(); int labN = 0, arrowN = 0;
         const float th = g_es.th * (fs > 1.5f ? fs / 1.5f : 1.f);
         for (const EspItem &g : it) {
             unsigned col = pal[(g.k < 0 ? 0 : g.k) % 8];
+            const float dd = he ? __builtin_sqrtf((g.x + .5f - eye[0]) * (g.x + .5f - eye[0]) + (g.y + .5f - eye[1]) * (g.y + .5f - eye[1]) + (g.z + .5f - eye[2]) * (g.z + .5f - eye[2])) : 0.f;
+            if (g_es.fade && he) { float far = g_es.maxd > 0 ? (float)g_es.maxd : 120.f, q = dd / far; if (q > 1.f) q = 1.f; col = (col & 0x00FFFFFF) | ((unsigned)(255.f * (1.f - 0.65f * q)) << 24); }     // дальние рамки бледнее
             float x0 = g.x, y0 = g.y, z0 = g.z, x1 = g.x + 1, y1 = g.y + 1, z1 = g.z + 1;
             float V[8][3] = {{x0, y0, z0}, {x1, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x0, y0, z1}, {x1, y0, z1}, {x0, y1, z1}, {x1, y1, z1}};
             static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
-            if (g_es.maxd > 0 && he) { float dd = __builtin_sqrtf((g.x + .5f - eye[0]) * (g.x + .5f - eye[0]) + (g.y + .5f - eye[1]) * (g.y + .5f - eye[1]) + (g.z + .5f - eye[2]) * (g.z + .5f - eye[2])); if (dd > g_es.maxd) continue; }
+            if (g_es.maxd > 0 && he && dd > g_es.maxd) continue;
+            if (!haveNear && he && mode == 1) {                                        // список отсортирован по расстоянию: первая подходящая цель и есть ближайшая
+                float d[3] = {g.x + .5f - eye[0], g.y + .5f - eye[1], g.z + .5f - eye[2]};
+                nearAng = __builtin_atan2f(cv3dot(d, c.right), cv3dot(d, c.fwd)) * 57.29578f; nearD = dd; haveNear = true;
+                const bool ru0 = g_es.lang == 1 && g_fontCyr.load(); nearName = g.k >= 0 && g.k < (int)keys.size() ? espDisp(keys[g.k], ru0) : Str("?"); }
             if (g_es.fill > 0) {                                                   // полупрозрачная заливка граней с отсечением по ближней плоскости (не мигает у лица)
                 float cl[8][4]; bool all = true; for (int i = 0; i < 8 && all; i++) all = camClip(c, V[i], cl[i]);
                 if (all) {
@@ -3292,12 +3334,29 @@ static void espDraw(int W, int H) {
                 }
             }
             for (int e = 0; e < 12; e++) espLine(dl, c, V[E[e][0]], V[E[e][1]], col, th, W, H);
-            float ctr[3] = {g.x + 0.5f, g.y + 1.2f, g.z + 0.5f}, nx, ny, w;
-            if (!camProject(c, ctr, nx, ny, w)) { behind++; continue; }
-            shown++;
-            float sx = (nx * 0.5f + 0.5f) * W, sy = (1.f - (ny * 0.5f + 0.5f)) * H;
-            if (sx < -50 || sx > W + 50 || sy < -50 || sy > H + 50) continue;
-            float dist = he ? __builtin_sqrtf((ctr[0] - eye[0]) * (ctr[0] - eye[0]) + (ctr[1] - 1.2f + 0.5f - eye[1]) * (ctr[1] - 1.2f + 0.5f - eye[1]) + (ctr[2] - eye[2]) * (ctr[2] - eye[2])) : w;
+            float ctr[3] = {g.x + 0.5f, g.y + 1.2f, g.z + 0.5f}, nx = 0.f, ny = 0.f, w = 0.f;
+            const bool front = camProject(c, ctr, nx, ny, w);
+            float sx = 0.f, sy = 0.f; bool onScr = false;
+            if (front) { shown++; sx = (nx * 0.5f + 0.5f) * W; sy = (1.f - (ny * 0.5f + 0.5f)) * H; onScr = !(sx < -50 || sx > W + 50 || sy < -50 || sy > H + 50); } else behind++;
+            const float dist = he ? dd : w;
+            if (!onScr) {                                                              // цель сзади или за краем: стрелка на краю экрана в её сторону (до 8 ближайших)
+                if (g_es.arrows && he && arrowN < 8) { float cl[4];
+                    if (camClip(c, ctr, cl)) {
+                        float dx = cl[0], dy = cl[1]; if (c.flipY) dy = -dy; if (cl[3] < 0.05f) { dx = -dx; dy = -dy; }
+                        float Ln = __builtin_sqrtf(dx * dx + dy * dy); if (Ln < 1e-5f) { dx = 0.f; dy = -1.f; Ln = 1.f; } dx /= Ln; dy /= Ln;
+                        const float mg = 46.f * fs / 1.5f, hw = W * 0.5f - mg, hh = H * 0.5f - mg;
+                        float tx = __builtin_fabsf(dx) > 1e-4f ? hw / __builtin_fabsf(dx) : 1e9f, ty = __builtin_fabsf(dy) > 1e-4f ? hh / __builtin_fabsf(dy) : 1e9f, tt = tx < ty ? tx : ty;
+                        float ax = W * 0.5f + dx * tt, ay = H * 0.5f - dy * tt, ux = dx, uy = -dy, px = -uy, py = ux, sz = 16.f * fs / 1.5f;
+                        ImVec2 pts[3] = {ImVec2(ax, ay), ImVec2(ax - ux * sz * 1.6f + px * sz * 0.8f, ay - uy * sz * 1.6f + py * sz * 0.8f), ImVec2(ax - ux * sz * 1.6f - px * sz * 0.8f, ay - uy * sz * 1.6f - py * sz * 0.8f)};
+                        float ar = 0.f; for (int i = 0; i < 3; i++) { const ImVec2 &p0 = pts[i], &p1 = pts[(i + 1) % 3]; ar += p0.x * p1.y - p1.x * p0.y; } if (ar < 0.f) std::swap(pts[1], pts[2]);
+                        dl->AddConvexPolyFilled(pts, 3, col);
+                        if (g_es.labels) { char tb[32]; snprintf(tb, sizeof tb, "%.0f", dist); ImVec2 ts = ImGui::CalcTextSize(tb);
+                            float lx = ax - ux * sz * 2.8f - ts.x / 2, ly = ay - uy * sz * 2.8f - ts.y / 2;
+                            dl->AddText(ImVec2(lx + 1, ly + 1), IM_COL32(0, 0, 0, 220), tb); dl->AddText(ImVec2(lx, ly), col, tb); }
+                        arrowN++;
+                    } }
+                continue;
+            }
             if (++labN > 24 && mode != 2) { continue; }
             if (!g_es.labels) { if (g_es.tracers && mode == 1) dl->AddLine(ImVec2(W / 2.f, (float)H), ImVec2(sx, sy), (col & 0x00FFFFFF) | 0x66000000, 1.f); continue; }
             const bool ru = g_es.lang == 1 && g_fontCyr.load(); Str nm = g.k >= 0 && g.k < (int)keys.size() ? espDisp(keys[g.k], ru) : Str("?");
@@ -3308,13 +3367,22 @@ static void espDraw(int W, int H) {
         }
     }
     if (hc && c.rel) { float tp[3]; if (!camPlayerMem(tp)) { dl->AddText(ImVec2(8, 8 + 22 * fs), IM_COL32(255, 220, 80, 240), "ESP: position not bound yet - walk a few steps"); } }
+    int calibS = -1; { std::lock_guard<std::mutex> lkc(g_cam.m); calibS = g_cam.calib; }
+    if (hc && !c.synth && calibS == -1 && mode == 1) dl->AddText(ImVec2(8, 8 + 22 * fs), IM_COL32(255, 220, 80, 240), "ESP: turn the camera a bit to calibrate");
+    if (hc && mode == 1 && g_es.info && g_es.labels && haveNear) {          // ближайшая цель: имя, расстояние, куда повернуть
+        const bool ru = g_es.lang == 1 && g_fontCyr.load();
+        char tn[160]; snprintf(tn, sizeof tn, ru ? "\xD0\x91\xD0\xBB\xD0\xB8\xD0\xB6\xD0\xB0\xD0\xB9\xD1\x88\xD0\xB0\xD1\x8F: %s %.0f%s  %s%.0f" : "Nearest: %s %.0f%s  %s%.0f", nearName.c_str(), nearD, ru ? "\xD0\xBC" : "m", nearAng >= 0 ? ">" : "<", __builtin_fabsf(nearAng));
+        float ty0 = g_espDbg.load() ? 8 + 88 * fs : (calibS == -1 && !c.synth ? 8 + 44 * fs : 8 + 22 * fs);
+        dl->AddText(ImVec2(9, ty0 + 1), IM_COL32(0, 0, 0, 220), tn); dl->AddText(ImVec2(8, ty0), IM_COL32(255, 255, 255, 240), tn); }
     if (g_espDbg.load() || !hc) {
         char t[200]; if (hc) { char fsb[48] = ""; float fsv = g_fovSet.load(); if (fsv > 0.f) snprintf(fsb, sizeof fsb, " (set %.0f x%.2f)", fsv, c.fovY / fsv);
             snprintf(t, sizeof t, "ESP %s%s fov %.1f%s asp %.2f  targets %d/%d behind %d", c.synth ? "SYN " : "", c.rel ? "rel" : "abs", c.fovY, fsb, c.asp, shown, total, behind); } else snprintf(t, sizeof t, "ESP: no camera yet (press Auto, then turn the camera)");
         dl->AddText(ImVec2(8, 8), IM_COL32(255, 255, 255, 230), t);
         if (hc) { float pe; { std::lock_guard<std::mutex> lkp(g_cam.m); pe = g_cam.posErr; } char t2[120]; int es = g_eyeStd.load();
             if (pe >= 0.f) snprintf(t2, sizeof t2, "pos mem=%s  err %.2f m", es == 1 ? "eye" : es == 0 ? "feet" : "?", pe); else snprintf(t2, sizeof t2, "pos mem=%s", es == 1 ? "eye" : es == 0 ? "feet" : "?");
-            dl->AddText(ImVec2(8, 8 + 44 * fs), IM_COL32(200, 230, 255, 220), t2); }
+            dl->AddText(ImVec2(8, 8 + 44 * fs), IM_COL32(200, 230, 255, 220), t2);
+            char t3[120]; snprintf(t3, sizeof t3, "cam: %s", c.synth ? "pose from memory (no rotating world matrix)" : calibS == 1 ? "world matrix, rotation confirmed" : calibS == 0 ? "fixed matrix (not used)" : "learning: turn the camera");
+            dl->AddText(ImVec2(8, 8 + 66 * fs), IM_COL32(200, 230, 255, 220), t3); }
     }
     ImGui::Render();
     int prevFb = 0; if (g_glGetIv) g_glGetIv(0x8CA6, &prevFb);               // рисуем только в экранный буфер: если игра оставила offscreen-буфер, не портим её текстуры (HUD)
@@ -5018,6 +5086,8 @@ input,select{padding:3px 5px;margin:1px 0}
 <details><summary style="font-size:11px;color:var(--dim);margin-top:6px">Ещё настройки</summary>
 <div class=zr><b>скан</b><select id=bei onchange="beSet()"><option value=500>0.5 с</option><option value=1000 selected>1 с</option><option value=2000>2 с</option><option value=5000>5 с</option></select><b>линия</b><select id=bet onchange="beSet()"><option>1</option><option selected>2</option><option>3</option><option>4</option><option>6</option></select></div>
 <div class=zr><b>трассеры</b><select id=betr onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><b>подписи</b><select id=belb onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select></div>
+<div class=zr><b>стрелки</b><select id=bear onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><b>бледнее вдаль</b><select id=befd onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select></div>
+<div class=zr><b>ближайшая</b><select id=beinf onchange="beSet()"><option value=1>да</option><option value=0>нет</option></select><button class=s onclick="call('cam',{reset:1})" style="width:auto;flex:none;margin:0">Сброс камеры</button></div>
 <div class=zr><b>дальность</b><select id=bem onchange="beSet()"><option value=0>без предела</option><option value=20>20 м</option><option value=50>50 м</option><option value=100>100 м</option></select></div>
 <div class=zr><b>Y</b><input id=bey1 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:56px"><b>..</b><input id=bey2 placeholder="авто" inputmode=numeric onchange="beSet()" style="width:56px"><select id=behm onchange="beSet()"><option value=a>±10</option><option value=u>-59..255</option></select></div>
 <div class=zr><b>saver</b><select id=besv onchange="beSet()"><option value=0>выкл</option><option value=1>вкл</option></select><button class=s onclick="call('scaf',{on:7,sv:'c'})" style="width:auto;flex:none;margin:0">Очистить</button></div>
@@ -5502,15 +5572,15 @@ let BE={on:0,r:15,fill:0,lang:'ru',iv:1000,th:2,tr:1,lb:1,md:0,y1:'',y2:'',gm:'a
 const BEPRE={dungeon:['spawner','chest'],ores:['diamond_ore','ancient_debris','emerald_ore','gold_ore','iron_ore','redstone_ore','lapis_ore','coal_ore'],chests:['chest','trapped_chest','ender_chest','barrel','shulker_box']};
 function $i(i){return document.getElementById(i)}
 function beSave(){try{BE.keys=BSEL.slice();BE.col=Object.assign({},BCOL);localStorage.setItem(BEK,JSON.stringify(BE))}catch(e){}}
-function beRead(){BE.r=+v('ber');BE.fill=+v('bel');BE.lang=v('beg');BE.iv=+v('bei');BE.th=+v('bet');BE.tr=+v('betr');BE.lb=+v('belb');BE.md=+v('bem');BE.y1=v('bey1');BE.y2=v('bey2');BE.gm=v('beq');BE.hm=v('behm');BE.sv=v('besv');BE.fm=v('befm');$i('bervl').textContent=BE.r>64?'ULTRA':BE.r}
-function beUI(){$i('ber').value=BE.r;$i('bervl').textContent=BE.r>64?'ULTRA':BE.r;$i('behm').value=BE.hm||'a';$i('besv').value=BE.sv||'0';$i('befm').value=BE.fm||'0';$i('bel').value=BE.fill;$i('beg').value=BE.lang;$i('bei').value=BE.iv;$i('bet').value=BE.th;$i('betr').value=BE.tr;$i('belb').value=BE.lb;$i('bem').value=BE.md;$i('bey1').value=BE.y1;$i('bey2').value=BE.y2;$i('beq').value=BE.gm;$i('besw').className='sw'+(BE.on?' on':'');beChips()}
+function beRead(){BE.r=+v('ber');BE.fill=+v('bel');BE.lang=v('beg');BE.iv=+v('bei');BE.th=+v('bet');BE.tr=+v('betr');BE.lb=+v('belb');BE.md=+v('bem');BE.y1=v('bey1');BE.y2=v('bey2');BE.gm=v('beq');BE.hm=v('behm');BE.sv=v('besv');BE.fm=v('befm');BE.ar=+v('bear');BE.fd=+v('befd');BE.inf=+v('beinf');$i('bervl').textContent=BE.r>64?'ULTRA':BE.r}
+function beUI(){$i('ber').value=BE.r;$i('bervl').textContent=BE.r>64?'ULTRA':BE.r;$i('behm').value=BE.hm||'a';$i('besv').value=BE.sv||'0';$i('befm').value=BE.fm||'0';$i('bear').value=BE.ar==null?1:BE.ar;$i('befd').value=BE.fd==null?1:BE.fd;$i('beinf').value=BE.inf==null?1:BE.inf;$i('bel').value=BE.fill;$i('beg').value=BE.lang;$i('bei').value=BE.iv;$i('bet').value=BE.th;$i('betr').value=BE.tr;$i('belb').value=BE.lb;$i('bem').value=BE.md;$i('bey1').value=BE.y1;$i('bey2').value=BE.y2;$i('beq').value=BE.gm;$i('besw').className='sw'+(BE.on?' on':'');beChips()}
 function beLoad(){try{Object.assign(BE,JSON.parse(localStorage.getItem(BEK)||'{}'))}catch(e){}BE.on=0;BSEL=(BE.keys||['spawner']).slice();BCOL=Object.assign({},BE.col||{});beUI()}
 function beChips(){BSEL.forEach((k,i)=>{if(!BCOL[k])BCOL[k]=BPAL[i%8]});$i('bechips').innerHTML=BSEL.length?BSEL.map(k=>{const b=BL.find(x=>x[0]==k);return '<span class=bpch><input type=color value="#'+BCOL[k]+'" onchange="BCOL[\''+k+'\']=this.value.slice(1);beSet()"> '+(b?b[2]:k)+' <a onclick="bpToggle(\''+k+'\');beChips();beSet()">✕</a></span>'}).join(''):'<span style="opacity:.6;font-size:12px">блоки не выбраны — нажми «＋ Блоки»</span>'}
 function bePreset(n){BSEL=BEPRE[n].slice();beChips();beSet()}
 function beSet(){beRead();beSave();if(BE.on){clearTimeout(BET);BET=setTimeout(beApply,350)}}
 async function beApply(){
  beSave();if(!BE.on||!BSEL.length)return;
- const o={lang:BE.lang,th:BE.th,fill:BE.fill,tr:BE.tr,lb:BE.lb,md:BE.md};BSEL.forEach((k,i)=>o['c'+i]=BCOL[k]||BPAL[i%8]);
+ const o={lang:BE.lang,th:BE.th,fill:BE.fill,tr:BE.tr,lb:BE.lb,md:BE.md,ar:BE.ar==null?1:BE.ar,fd:BE.fd==null?1:BE.fd,inf:BE.inf==null?1:BE.inf};BSEL.forEach((k,i)=>o['c'+i]=BCOL[k]||BPAL[i%8]);
  await api('espstyle',o);
  await api('scaf',{on:7,k:BSEL.join(','),r:BE.r>64?999:BE.r,iv:BE.iv,ylo:BE.y1,yhi:BE.y2,hm:BE.hm,sv:BE.sv||'0',fm:BE.fm||'0',gm:BE.gm,auto:1});
  await api('scaf',{on:8,m:1});bePoll()}
@@ -5683,12 +5753,13 @@ const MODS=[
 {c:'Мир',id:'sf',n:'Scaffold',st:()=>(S.sc||'').startsWith('1')?1:0,sub:()=>'',
  tg:on=>call('scaf',on?{on:1,eye:gv('sf','e'),br:gv('sf','b'),rad:gv('sf','r')}:{on:0}),live:0,set:[{id:'r',l:'площадка',t:'sel',o:[['0','1x1'],['1','3x3'],['2','5x5']],d:'0'},{id:'e',l:'Y',t:'sel',o:[['162','авто'],['0','ноги']],d:'162'},{id:'b',l:'бридж',t:'sel',o:[['1','вкл'],['0','выкл']],d:'1'}]},
 {c:'Мир',id:'dg',n:'Block ESP',st:()=>DGON?1:0,sub:()=>DGON?gv('dg','k'):'',
- tg:async on=>{DGON=on?1:0;if(!on){await api('scaf',{on:7,r:0});return call('scaf',{on:8,m:0})}const o={lang:'ru',th:gv('dg','th'),fill:gv('dg','fl')};['c0','c1','c2'].forEach(k=>o[k]=gv('dg',k));await api('espstyle',o);await api('scaf',{on:7,k:gv('dg','k'),r:gv('dg','r'),ylo:gv('dg','y1'),yhi:gv('dg','y2'),iv:gv('dg','iv'),gm:gv('dg','g'),auto:1});return call('scaf',{on:8,m:1})},live:0,
+ tg:async on=>{DGON=on?1:0;if(!on){await api('scaf',{on:7,r:0});return call('scaf',{on:8,m:0})}const o={lang:'ru',th:gv('dg','th'),fill:gv('dg','fl'),ar:gv('dg','ar'),fd:gv('dg','fd'),inf:gv('dg','inf')};['c0','c1','c2'].forEach(k=>o[k]=gv('dg',k));await api('espstyle',o);await api('scaf',{on:7,k:gv('dg','k'),r:gv('dg','r'),ylo:gv('dg','y1'),yhi:gv('dg','y2'),iv:gv('dg','iv'),gm:gv('dg','g'),auto:1});return call('scaf',{on:8,m:1})},live:0,
  set:[{id:'k',l:'цель',t:'sel',o:[['spawner','Данжи'],['spawner,chest','Данжи+сундуки'],['diamond','Алмазы'],['debris','Обломки'],['emerald','Изумруды'],['gold','Золото'],['iron','Железо'],['redstone','Редстоун'],['lapis','Лазурит'],['chest','Сундуки'],['diamond,debris,emerald','Ценные руды']],d:'spawner'},
  {id:'r',l:'радиус',t:'sel',o:[15,24,32,48,64,96],d:15},{id:'y1',l:'Y от',t:'in',d:'',ph:'авто'},{id:'y2',l:'Y до',t:'in',d:'',ph:'авто'},{id:'iv',l:'скан, мс',t:'sel',o:[500,1000,2000,5000],d:1000},{id:'c0',l:'цвет 1',t:'in',d:'00ff78'},{id:'c1',l:'цвет 2',t:'in',d:'ffc828'},{id:'c2',l:'цвет 3',t:'in',d:'50c8ff'},{id:'th',l:'линия',t:'sel',o:[1,2,3,4,6],d:2},{id:'fl',l:'заливка %',t:'sel',o:[0,15,30,50],d:0},
  {id:'g',l:'кадры',t:'sel',o:[['all','все слоты'],['9','слот 9']],d:'all'},
- {t:'btns',b:[['Обновить',async()=>{const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});log(b.trim()+'\n\n'+a)}],['Авто поиск',()=>call('autopos',{on:1,fresh:1,gm:gv('dg','g')})],['Статус',()=>call('autopos',{on:2})],['Цвета',()=>call('espstyle',{c0:gv('dg','c0'),c1:gv('dg','c1'),c2:gv('dg','c2'),th:gv('dg','th'),fill:gv('dg','fl')})]]},
- {t:'btns',b:[['Цели',()=>call('scaf',{on:8,m:1})],['Тест',()=>call('scaf',{on:8,m:2})],['Выкл',()=>call('scaf',{on:8,m:0})],['Камера, FOV',()=>call('cam',{on:2})]]},
+ {id:'ar',l:'стрелки',t:'sel',o:[['1','да'],['0','нет']],d:'1'},{id:'fd',l:'бледнее',t:'sel',o:[['1','да'],['0','нет']],d:'1'},{id:'inf',l:'ближайшая',t:'sel',o:[['1','да'],['0','нет']],d:'1'},
+ {t:'btns',b:[['Обновить',async()=>{const a=await api('scaf',{on:7});const b=await api('autopos',{on:2});log(b.trim()+'\n\n'+a)}],['Авто поиск',()=>call('autopos',{on:1,fresh:1,gm:gv('dg','g')})],['Статус',()=>call('autopos',{on:2})],['Стиль',()=>call('espstyle',{c0:gv('dg','c0'),c1:gv('dg','c1'),c2:gv('dg','c2'),th:gv('dg','th'),fill:gv('dg','fl'),ar:gv('dg','ar'),fd:gv('dg','fd'),inf:gv('dg','inf')})]]},
+ {t:'btns',b:[['Цели',()=>call('scaf',{on:8,m:1})],['Тест',()=>call('scaf',{on:8,m:2})],['Выкл',()=>call('scaf',{on:8,m:0})],['Камера, FOV',()=>call('cam',{on:2})],['Сброс камеры',()=>call('cam',{reset:1})]]},
  {t:'btns',b:[['Слоты вкл',()=>call('gmall',{on:1})],['Слоты выкл',()=>call('gmall',{on:0})],['Вызовы',()=>call('gmall',{on:2})]]}]},
 {c:'Мир',id:'fb',n:'Fast brick',st:()=>0,sub:()=>'',
  tg:on=>call('scaf',{on:5,fb:on?gv('fb','n'):0}),live:0,set:[{id:'n',l:'блоков',t:'sel',o:[1,2,3,4,6,8],d:4}]},
@@ -6510,6 +6581,7 @@ static Str route(const Str &path, const Params &q) {
     }
     if (path == "espstyle") return espStyleRoute(q);
     if (path == "cam") {                                           // камера из GL: on=1 включить, on=0 выключить, on=2 отчёт
+        if (P(q, "reset") == "1") { g_trkReset = true; return "калибровка камеры сброшена: покрути камеру (повернись на 360°), и ESP снова выберет вращающуюся матрицу\n"; }
         Str on = P(q, "on", "2");
         if (on == "1") { g_air.im = im; Str ce = camStart(); return ce.empty() ? "камера из GL включена\n" + camReport() : ce; }
         if (on == "0") { g_cam.on = 0; return "камера из GL выключена (хуки остаются, но ничего не собирают)\n"; }
