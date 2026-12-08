@@ -3014,7 +3014,9 @@ static void camEval(int n, int W, int H) {
         float maxAcc = 0.f; for (size_t c = 0; c < tk.size(); c++) if (tk[c] >= 0 && g_trk[tk[c]].acc > maxAcc) maxAcc = g_trk[tk[c]].acc;
         const bool turning = maxAcc > 5.f;                                // кто-то заметно вращается (игрок крутит камеру)
         for (size_t c = 0; c < tk.size(); c++) { if (tk[c] < 0) continue; CamTrk &t = g_trk[tk[c]];
+            const CamCand &rc = cs[rep[c]]; const float Lf = cv3len(rc.fwd); const bool axis = Lf > 0.f && __builtin_fabsf(rc.fwd[0]) < 0.004f * Lf && __builtin_fabsf(rc.fwd[1]) < 0.004f * Lf;
             if (t.acc > 3.f && t.age > 5) { t.world = true; t.fixed = false; }
+            else if (axis && t.age > 5) { t.fixed = true; t.world = false; }
             else if (turning && t.age > 25 && t.acc < 0.4f) { t.fixed = true; t.world = false; } }
     }
     { float lf, la; { std::lock_guard<std::mutex> lk0(g_cam.m); lf = g_cam.hasPrev ? g_cam.lastFov : 0.f; la = g_cam.lastAsp; }
@@ -3042,8 +3044,10 @@ static void camEval(int n, int W, int H) {
     }
     int calib = -1; float projFov = 0.f; bool worldMissing = false;
     if (mc >= 0 && tk[mc] >= 0) calib = g_trk[tk[mc]].world ? 1 : g_trk[tk[mc]].fixed ? 0 : -1;
-    { float bw = 0.f; for (size_t c = 0; c < tk.size(); c++) if (tk[c] >= 0 && g_trk[tk[c]].fixed && w0[c] > bw) { bw = w0[c]; projFov = cs[rep[c]].fovY; } }   // FOV неподвижной матрицы = проекция кадра, уже с множителем бега/полёта
-    if (bi >= 0 && calib == 0) { if (projFov < 4.f) projFov = cs[bi].fovY; worldMissing = true; bi = -1; }   // выбранная матрица неподвижна: это не камера мира, берём позу из памяти
+    { float bw = 0.f; for (size_t c = 0; c < tk.size(); c++) if (tk[c] >= 0 && g_trk[tk[c]].fixed && w0[c] > bw) {   // FOV неподвижной «чистой» проекции = FOV кадра с множителем бега/полёта; рука и прочее имеют другой FOV
+            float fv = cs[rep[c]].fovY; bool ok2 = fset > 0.f ? (fv / fset > 0.85f && fv / fset < 1.3f) : (fv > 20.f && fv < 130.f);
+            if (ok2) { bw = w0[c]; projFov = fv; } } }
+    if (bi >= 0 && calib == 0) { worldMissing = true; bi = -1; }   // выбранная матрица неподвижна: это не камера мира, берём позу из памяти
     std::lock_guard<std::mutex> lk(g_cam.m);
     g_cam.nSeen = seen; g_cam.nOk = ok; g_cam.frames++; g_cam.calib = calib; g_cam.projFov = projFov;
     if (g_cam.frames % 20 == 1) { Str ti; char tb[140]; int kk = 0; for (const CamTrk &t : g_trk) { if (kk++ >= 8) break; snprintf(tb, sizeof tb, " матрица fov %.1f asp %.2f, кадров %d, вращение %.1f: %s\n", t.fov, t.asp, t.age, t.acc, t.world ? "ВРАЩАЕТСЯ С КАМЕРОЙ (мир)" : t.fixed ? "неподвижная (рука/проекция)" : "пока неясно"); ti += tb; } g_cam.trkInfo = ti; }
@@ -3373,7 +3377,7 @@ static void espDraw(int W, int H) {
         const bool ru = g_es.lang == 1 && g_fontCyr.load();
         char tn[160]; snprintf(tn, sizeof tn, ru ? "\xD0\x91\xD0\xBB\xD0\xB8\xD0\xB6\xD0\xB0\xD0\xB9\xD1\x88\xD0\xB0\xD1\x8F: %s %.0f%s  %s%.0f" : "Nearest: %s %.0f%s  %s%.0f", nearName.c_str(), nearD, ru ? "\xD0\xBC" : "m", nearAng >= 0 ? ">" : "<", __builtin_fabsf(nearAng));
         float ty0 = g_espDbg.load() ? 8 + 88 * fs : (calibS == -1 && !c.synth ? 8 + 44 * fs : 8 + 22 * fs);
-        dl->AddText(ImVec2(9, ty0 + 1), IM_COL32(0, 0, 0, 220), tn); dl->AddText(ImVec2(8, ty0), IM_COL32(255, 255, 255, 240), tn); }
+        const float tx0 = W * 0.125f; dl->AddText(ImVec2(tx0 + 1, ty0 + 1), IM_COL32(0, 0, 0, 220), tn); dl->AddText(ImVec2(tx0, ty0), IM_COL32(255, 255, 255, 240), tn); }
     if (g_espDbg.load() || !hc) {
         char t[200]; if (hc) { char fsb[48] = ""; float fsv = g_fovSet.load(); if (fsv > 0.f) snprintf(fsb, sizeof fsb, " (set %.0f x%.2f)", fsv, c.fovY / fsv);
             snprintf(t, sizeof t, "ESP %s%s fov %.1f%s asp %.2f  targets %d/%d behind %d", c.synth ? "SYN " : "", c.rel ? "rel" : "abs", c.fovY, fsb, c.asp, shown, total, behind); } else snprintf(t, sizeof t, "ESP: no camera yet (press Auto, then turn the camera)");
